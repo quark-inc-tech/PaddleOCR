@@ -381,7 +381,11 @@ def main() -> int:
     check_train_lists()
     check_charset_consistency()
     check_gpu()
-    check_docker()
+    if not args.in_container:
+        # docker CLI/runtime check is a host concern; the training image deliberately
+        # doesn't ship the docker client. Running this check inside the container always
+        # fails and the failure is meaningless — skip it there.
+        check_docker()
 
     if args.in_container:
         check_paddle_runtime()
