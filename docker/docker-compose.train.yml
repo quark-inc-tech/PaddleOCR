@@ -17,6 +17,10 @@ services:
     volumes:
       - ../:/workspace/PaddleOCR
     working_dir: /workspace/PaddleOCR
+    # Default Docker /dev/shm is 64 MB; Paddle DataLoader workers share tensors via shm and
+    # crash with "Unexpected BUS error" once it overflows (seen on T4 with batch_size_per_card
+    # 64 + num_workers 4). 2 GB is comfortable headroom.
+    shm_size: "2gb"
     deploy:
       resources:
         reservations:
