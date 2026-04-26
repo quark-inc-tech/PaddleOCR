@@ -174,44 +174,67 @@ def check_charset_consistency() -> None:
         return
     charset = set(c for c in keys_path.read_text(encoding="utf-8").split("\n") if c)
 
-    out_of_charset = set()
-    n_labels = 0
-    for manifest_rel in ("training/generated/synthetic_proposals.json",
-                         "training/generated/proposals.json"):
-        m = REPO_ROOT / manifest_rel
-        if not m.exists():
-            continue
-        try:
-            data = json.loads(m.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        for entry in data:
-            label = entry.get("proposed_label", "") or ""
-            n_labels += 1
-            for c in label:
-                if c not in charset and c != "":
-                    out_of_charset.add(c)
+    # Prefer the compiled train/val lists — those are what training actually
+    # consumes. compile_train_data.py drops out-of-charset rows, so source
+    # manifests can legitimately contain OOV chars while the compiled lists
+    # are clean. Fall back to manifests + decisions if lists aren't compiled yet.
+    train_list = REPO_ROOT / "training/generated/train_list.txt"
+    val_list = REPO_ROOT / "training/generated/val_list.txt"
 
-    dec_path = REPO_ROOT / "training/generated/decisions.json"
-    if dec_path.exists():
-        try:
-            for v in json.loads(dec_path.read_text(encoding="utf-8")).values():
-                if v.get("state") not in ("confirmed", "edited"):
+    out_of_charset: set[str] = set()
+    n_labels = 0
+    source_label = ""
+
+    if train_list.exists() and val_list.exists():
+        source_label = "compiled train/val lists"
+        for lst in (train_list, val_list):
+            for line in lst.read_text(encoding="utf-8").splitlines():
+                if not line:
                     continue
-                for c in v.get("label", "") or "":
-                    if c not in charset and c != "":
+                _, _, label = line.partition("\t")
+                n_labels += 1
+                for c in label:
+                    if c and c not in charset:
                         out_of_charset.add(c)
-        except Exception:
-            pass
+    else:
+        source_label = "source manifests"
+        for manifest_rel in ("training/generated/synthetic_proposals.json",
+                             "training/generated/proposals.json"):
+            m = REPO_ROOT / manifest_rel
+            if not m.exists():
+                continue
+            try:
+                data = json.loads(m.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for entry in data:
+                label = entry.get("proposed_label", "") or ""
+                n_labels += 1
+                for c in label:
+                    if c and c not in charset:
+                        out_of_charset.add(c)
+
+        dec_path = REPO_ROOT / "training/generated/decisions.json"
+        if dec_path.exists():
+            try:
+                for v in json.loads(dec_path.read_text(encoding="utf-8")).values():
+                    if v.get("state") not in ("confirmed", "edited"):
+                        continue
+                    for c in v.get("label", "") or "":
+                        if c and c not in charset:
+                            out_of_charset.add(c)
+            except Exception:
+                pass
 
     if not n_labels:
         check("charset", "warn", "no labels found to validate against")
     elif not out_of_charset:
-        check("charset", "pass", f"all chars in {n_labels} labels appear in ppocr_keys_new.txt")
+        check("charset", "pass",
+              f"all chars in {n_labels} labels ({source_label}) appear in ppocr_keys_new.txt")
     else:
         sample = ", ".join(repr(c) for c in sorted(out_of_charset)[:10])
         check("charset", "fail",
-              f"{len(out_of_charset)} chars are NOT in ppocr_keys_new.txt (e.g. {sample}). "
+              f"{len(out_of_charset)} chars are NOT in ppocr_keys_new.txt (in {source_label}; e.g. {sample}). "
               f"Training would crash at CTCLabelEncode. Either remove those samples or add the chars to the charset (which requires retraining the output layer).")
 
 

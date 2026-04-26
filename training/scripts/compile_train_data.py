@@ -36,6 +36,22 @@ VAL_LIST = GEN_DIR / "val_list.txt"
 SUMMARY_JSON = GEN_DIR / "train_data_summary.json"
 
 
+def _load_charset() -> set[str]:
+    p = REPO_ROOT / "training/source/ppocr_keys_new.txt"
+    return {c for c in p.read_text(encoding="utf-8").split("\n") if c}
+
+
+def _drop_oov(samples: list[tuple[str, str, str]],
+              charset: set[str]) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """Returns (kept, dropped). A sample is dropped if its label contains any
+    character not in the charset (space is always allowed)."""
+    kept, dropped = [], []
+    for path, label, kind in samples:
+        bad = [c for c in label if c not in charset and c != " "]
+        (dropped if bad else kept).append((path, label, kind))
+    return kept, dropped
+
+
 def collect_real_samples() -> list[tuple[str, str, str]]:
     """Returns list of (crop_path, label, kind) for confirmed/edited/noise entries."""
     if not PROPOSALS_JSON.exists():
@@ -106,6 +122,15 @@ def main() -> None:
     print(f"Synthetic samples:     {len(syn)}")
 
     all_samples = real + syn
+
+    charset = _load_charset()
+    all_samples, dropped = _drop_oov(all_samples, charset)
+    if dropped:
+        from collections import Counter
+        bad_chars = Counter(c for _, label, _ in dropped for c in label if c not in charset and c != " ")
+        print(f"\n[oov] Dropped {len(dropped)} samples with out-of-charset chars.")
+        print(f"      Top out-of-charset chars: {bad_chars.most_common(10)}")
+
     if not all_samples:
         raise SystemExit("No samples found. Run the data-prep scripts and review at least some real crops first.")
 
