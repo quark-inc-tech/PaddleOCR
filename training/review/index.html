@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>rec_new label review</title>
+<style>
+  :root {
+    --bg: #1e1e1e; --fg: #e6e6e6; --muted: #888; --card: #2a2a2a;
+    --pending: #555; --confirmed: #2e7d32; --noise: #b71c1c; --edited: #1565c0;
+    --hover: #3a3a3a;
+  }
+  body { background: var(--bg); color: var(--fg); font-family: 'Segoe UI', Roboto, system-ui, sans-serif;
+         margin: 0; padding: 0; }
+  header { background: #111; padding: 10px 16px; display: flex; align-items: center; gap: 16px;
+           position: sticky; top: 0; z-index: 10; border-bottom: 1px solid #000; }
+  header h1 { font-size: 16px; margin: 0; }
+  header .stats { color: var(--muted); font-size: 13px; }
+  header button, header select { background: #333; color: var(--fg); border: 1px solid #555;
+           padding: 6px 12px; border-radius: 4px; cursor: pointer; font-size: 13px; }
+  header button:hover { background: var(--hover); }
+  header .spacer { flex: 1; }
+
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+          gap: 12px; padding: 12px; }
+  .card { background: var(--card); border-radius: 6px; overflow: hidden;
+          border: 3px solid var(--pending); transition: border-color 0.15s; }
+  .card.confirmed { border-color: var(--confirmed); }
+  .card.noise     { border-color: var(--noise); }
+  .card.edited    { border-color: var(--edited); }
+
+  .card .imgwrap { background: #000; display: flex; align-items: center; justify-content: center;
+           min-height: 80px; max-height: 200px; overflow: hidden; }
+  .card .imgwrap img { max-width: 100%; max-height: 200px; image-rendering: pixelated; }
+
+  .card .meta { padding: 8px 10px; font-size: 12px; color: var(--muted); display: flex;
+                justify-content: space-between; gap: 6px; }
+  .card .label { padding: 0 10px 6px 10px; font-size: 14px; word-break: break-all; }
+  .card .label input { width: 100%; background: #1a1a1a; color: var(--fg); border: 1px solid #555;
+                       padding: 4px 6px; font-size: 14px; border-radius: 3px; box-sizing: border-box; }
+  .card .actions { display: flex; padding: 0 8px 8px 8px; gap: 4px; }
+  .card .actions button { flex: 1; background: #333; color: var(--fg); border: 1px solid #555;
+                          padding: 6px 0; border-radius: 3px; cursor: pointer; font-size: 13px; }
+  .card .actions button:hover { background: var(--hover); }
+  .card .actions .b-confirm.active  { background: var(--confirmed); border-color: var(--confirmed); }
+  .card .actions .b-noise.active    { background: var(--noise);     border-color: var(--noise); }
+  .card .actions .b-edit.active     { background: var(--edited);    border-color: var(--edited); }
+
+  .source-tag { font-size: 11px; padding: 1px 6px; border-radius: 8px; background: #444; color: var(--fg); }
+  .source-tag.room { background: #2e5a7c; }
+  .source-tag.dim  { background: #6a4527; }
+  .source-tag.unmatched { background: #5a2828; }
+
+  #empty { color: var(--muted); padding: 40px; text-align: center; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>rec_new label review</h1>
+  <span class="stats" id="stats">loading…</span>
+  <span class="spacer"></span>
+  <select id="dataset" title="Switch between manifests">
+    <option value="../generated/proposals.json">Real (proposals.json)</option>
+    <option value="../generated/synthetic_proposals.json">Synthetic (synthetic_proposals.json)</option>
+  </select>
+  <select id="filter">
+    <option value="all">All</option>
+    <option value="pending">Pending only</option>
+    <option value="unmatched">Unmatched (likely noise)</option>
+    <option value="room">Room matches</option>
+    <option value="dim">Dimension matches</option>
+    <option value="mixed">Mixed measurements</option>
+    <option value="short_jp">Short Japanese</option>
+    <option value="noise">Noise (synthetic)</option>
+  </select>
+  <button id="btn-save">⬇ Save decisions</button>
+  <button id="btn-load">⬆ Load decisions</button>
+  <input type="file" id="file-load" accept=".json" style="display:none">
+</header>
+
+<div id="grid"></div>
+<div id="empty" style="display:none">No proposals match this filter.</div>
+
+<script>
+const CROP_BASE = '../generated/';   // crop_path is "proposals/foo.png" or "synthetic/foo.png", relative to training/generated/
+
+let proposals = [];
+let decisions = {};   // proposal.id -> {state: 'confirmed'|'noise'|'edited', label: string}
+
+function getInitialDataset() {
+  // ?file=path overrides; falls back to dropdown's current value
+  const u = new URL(window.location.href);
+  return u.searchParams.get('file') || document.getElementById('dataset').value;
+}
+
+async function loadProposals() {
+  const url = getInitialDataset();
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    proposals = await resp.json();
+  } catch (e) {
+    document.getElementById('grid').innerHTML =
+      `<div style="padding:40px;color:#f88">Could not load ${url}<br>Error: ${e.message}<br><br>Run from training/ via:<br><code>python -m http.server 8765</code><br>then open <code>http://localhost:8765/review/</code></div>`;
+    return;
+  }
+  // Reset decisions when switching datasets so synthetic spot-check doesn't mix with real review.
+  renderAll();
+}
+
+function renderAll() {
+  const filter = document.getElementById('filter').value;
+  const grid = document.getElementById('grid');
+  const empty = document.getElementById('empty');
+  grid.innerHTML = '';
+  let visible = 0;
+
+  for (const p of proposals) {
+    const dec = decisions[p.id] || {state: 'pending', label: p.proposed_label || ''};
+    if (filter === 'pending' && dec.state !== 'pending') continue;
+    if (filter === 'unmatched' && p.match_source !== 'unmatched') continue;
+    if (filter === 'room' && p.match_source !== 'room') continue;
+    if (filter === 'dim' && p.match_source !== 'dim') continue;
+    grid.appendChild(makeCard(p, dec));
+    visible++;
+  }
+  empty.style.display = visible === 0 ? 'block' : 'none';
+  updateStats();
+}
+
+function makeCard(p, dec) {
+  const card = document.createElement('div');
+  card.className = 'card ' + dec.state;
+  card.dataset.id = p.id;
+
+  card.innerHTML = `
+    <div class="imgwrap"><img src="${CROP_BASE}${p.crop_path}" alt="${p.id}" loading="lazy"></div>
+    <div class="meta">
+      <span class="source-tag ${p.match_source}">${p.match_source}${p.det_score ? ' ' + p.det_score.toFixed(2) : ''}</span>
+      <span title="${p.source_image}">${p.source_image.replace(/__floor\d+\.png$/, '')}</span>
+    </div>
+    <div class="label"><input type="text" value="${escapeAttr(dec.label)}"></div>
+    <div class="actions">
+      <button class="b-confirm ${dec.state==='confirmed' || dec.state==='edited' ? 'active' : ''}" title="Confirm label (1)">✓</button>
+      <button class="b-noise   ${dec.state==='noise' ? 'active' : ''}" title="Mark as noise (2)">✗</button>
+    </div>
+  `;
+
+  const input = card.querySelector('input');
+  const bC = card.querySelector('.b-confirm');
+  const bN = card.querySelector('.b-noise');
+
+  input.addEventListener('input', () => {
+    const cur = decisions[p.id] || {state: 'pending', label: p.proposed_label || ''};
+    cur.label = input.value;
+    if (input.value !== (p.proposed_label || '')) {
+      cur.state = 'edited';
+    } else if (cur.state === 'edited') {
+      cur.state = 'confirmed';
+    }
+    decisions[p.id] = cur;
+    setCardState(card, cur.state);
+    updateStats();
+  });
+  bC.addEventListener('click', () => {
+    decisions[p.id] = {state: input.value === (p.proposed_label || '') ? 'confirmed' : 'edited',
+                      label: input.value};
+    setCardState(card, decisions[p.id].state);
+    updateStats();
+  });
+  bN.addEventListener('click', () => {
+    decisions[p.id] = {state: 'noise', label: ' '};
+    setCardState(card, 'noise');
+    updateStats();
+  });
+
+  return card;
+}
+
+function setCardState(card, state) {
+  card.classList.remove('pending', 'confirmed', 'noise', 'edited');
+  card.classList.add(state);
+  const bC = card.querySelector('.b-confirm');
+  const bN = card.querySelector('.b-noise');
+  bC.classList.toggle('active', state === 'confirmed' || state === 'edited');
+  bN.classList.toggle('active', state === 'noise');
+}
+
+function escapeAttr(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function updateStats() {
+  const total = proposals.length;
+  let confirmed = 0, noise = 0, edited = 0, pending = 0;
+  for (const p of proposals) {
+    const s = (decisions[p.id] || {state: 'pending'}).state;
+    if (s === 'confirmed') confirmed++;
+    else if (s === 'noise') noise++;
+    else if (s === 'edited') edited++;
+    else pending++;
+  }
+  document.getElementById('stats').textContent =
+    `${total} total · ${confirmed} ✓ · ${edited} ✏ · ${noise} ✗ · ${pending} pending`;
+}
+
+document.getElementById('btn-save').addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(decisions, null, 2)], {type: 'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'decisions.json';
+  a.click();
+});
+
+document.getElementById('btn-load').addEventListener('click', () => {
+  document.getElementById('file-load').click();
+});
+document.getElementById('file-load').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const text = await file.text();
+  try {
+    decisions = JSON.parse(text);
+    renderAll();
+  } catch (err) {
+    alert('Invalid decisions.json: ' + err.message);
+  }
+});
+
+document.getElementById('filter').addEventListener('change', renderAll);
+
+// Switch dataset via dropdown -> reload proposals
+document.getElementById('dataset').addEventListener('change', (e) => {
+  decisions = {};   // dropping decisions on dataset switch is intentional
+  const u = new URL(window.location.href);
+  u.searchParams.set('file', e.target.value);
+  history.replaceState(null, '', u.toString());
+  loadProposals();
+});
+
+// On load, sync dropdown with ?file= param (if present)
+{
+  const u = new URL(window.location.href);
+  const f = u.searchParams.get('file');
+  if (f) document.getElementById('dataset').value = f;
+}
+
+// Keyboard shortcuts: 1 = confirm, 2 = noise, on the focused card
+document.addEventListener('keydown', (e) => {
+  if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+  const focused = document.activeElement && document.activeElement.closest('.card');
+  if (!focused) return;
+  if (e.key === '1') focused.querySelector('.b-confirm').click();
+  if (e.key === '2') focused.querySelector('.b-noise').click();
+});
+
+loadProposals();
+</script>
+</body>
+</html>
