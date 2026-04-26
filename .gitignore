@@ -38,3 +38,18 @@ test_tipc/web/node_modules/
 
 .venv/
 .worktrees/
+
+# AssessMeister rec_new training pipeline — derived data and checkpoints.
+# training/source/ and training/scripts/ stay tracked; everything else is regenerated.
+training/generated/
+training/output/
+
+# Large binary checkpoints / models in training/source/ exceed GitHub's 100 MB push limit.
+# Document how to fetch them in training/source/README.md instead of committing.
+training/source/*.onnx
+training/source/*.pdparams
+
+# Generated tarballs from build_data_tarball.py (for EC2 transfer)
+train_data_*.tar.gz
+
+.claude/

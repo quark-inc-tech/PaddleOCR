@@ -1,0 +1,35 @@
+# Don't ship local-dev artefacts into the build context.
+# Note: the image build doesn't COPY anything from the repo (the repo is mounted at runtime),
+# but a small .dockerignore still speeds up `docker build` by trimming the build context tarball.
+
+.git/
+.github/
+.vscode/
+.idea/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.egg-info/
+
+# Generated / training artefacts (recreated on demand from scripts)
+training/generated/
+training/output/
+
+# Local docs / scratch
+**/.DS_Store
+**/Thumbs.db
+**/*.log
+
+# Big upstream-only directories that aren't needed at build time
+deploy/
+ppstructure/
+applications/
+benchmark/
+test_tipc/
+tests/
+docs/
+overrides/
+readme/
+mcp_server/
+paddleocr-js/
+langchain-paddleocr/
