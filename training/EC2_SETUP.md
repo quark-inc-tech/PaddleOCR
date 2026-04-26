@@ -2,6 +2,8 @@
 
 Repeatable recipe for training the AssessMeister `rec_new` model on a fresh EC2 GPU instance. The image we use is the same one in `docker/Dockerfile.train` that runs locally — only the GPU changes.
 
+> **For an AI agent (Claude Code, Cursor, etc.) running on EC2:** read **[AGENT_INSTRUCTIONS.md](AGENT_INSTRUCTIONS.md)** instead. That file is a top-to-bottom runbook with decision rules, failure modes, and the critical 1-iteration smoke-test step that catches GPU-architecture mismatches before they waste a long training run.
+
 ## Choosing an instance
 
 | Instance | GPU | VRAM | $ /hr (on-demand) | Why pick it |
@@ -99,14 +101,25 @@ docker compose -f docker/docker-compose.train.yml run --rm shell -c "
 
 (Same `--seed 42` as local → same synthetic dataset.)
 
-## Build the training image and verify GPU
+## Verify the environment BEFORE building
 
 ```bash
-docker compose -f docker/docker-compose.train.yml build      # ~5 min
-docker compose -f docker/docker-compose.train.yml run --rm gpu-check
+python training/scripts/verify_environment.py
 ```
 
-Look for `PaddlePaddle works well on 1 GPU.` **and no `CUDA error 209` lines above it**. If you see error 209s the wheel doesn't have kernels for this GPU's compute capability — pick a different instance type or ask for a Paddle build that includes the architecture.
+This checks data files, manifests, charset consistency, GPU compute capability, and Docker setup. **Do not proceed if it exits non-zero** — fix the listed issues first. Common one: missing `det.onnx` or `*.pdparams` because the tarball wasn't extracted.
+
+## Build the training image and verify GPU + smoke-train
+
+```bash
+docker compose -f docker/docker-compose.train.yml build      # ~10-15 min first time
+docker compose -f docker/docker-compose.train.yml run --rm shell \
+    -c "python training/scripts/verify_environment.py --in-container"
+```
+
+The `--in-container` run adds two checks: Paddle imports + a 1-iteration `tools/train.py` smoke test. The smoke test is critical — `paddle.utils.run_check()` alone passes on Blackwell GPUs where actual training crashes (THRUST/CUB lacks sm_120 kernels). Only the smoke training catches that.
+
+If the smoke training crashes with `CUDA error 209` / `not compiled for SM xx` / `thrust::system_error`, the GPU is wrong for this Paddle build — switch instance type.
 
 ## Run training
 
