@@ -50,6 +50,25 @@ FONTS_WIN = [
     "C:/Windows/Fonts/BIZ-UDGothicR.ttc",
 ]
 
+# Linux fallback (the docker training image installs fonts-noto-cjk + extra here).
+# Lets the script run in-container on EC2 where Windows paths don't exist.
+FONTS_LINUX = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Light.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Thin.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Black.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Light.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-SemiBold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Black.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-ExtraLight.ttc",
+]
+
 # -------- text generators ---------------------------------------------------
 
 # Multiples of 910 mm dominate Japanese floor plans (1 ken = 1820 mm).
@@ -74,6 +93,62 @@ def gen_dim() -> str:
     else:
         v = random.choice(ROUND_VALUES)
     return _format_dim(v)
+
+
+# Pairs of digits the rec_japan / rec_new model is most likely to confuse, in priority order.
+# Heavily over-sampling these in 'digits-hard' mode forces the network to attend to the small
+# distinguishing features (5/6 = curve at top vs bottom; 3/8 = closed loop; 0/8 = stroke
+# count; 9/4 = tail vs gap).
+CONFUSABLE_PAIRS = [("5", "6"), ("3", "8"), ("0", "8"), ("9", "4")]
+
+
+def _safe_first_digit(d: str) -> str:
+    """Avoid leading-zero strings — they're never seen in real dimension labels."""
+    return d if d != "0" else str(random.randint(1, 9))
+
+
+def gen_digits_hard() -> str:
+    """Digit-only label biased toward confusable-pair coverage.
+
+    Emits a mix of:
+      - 4-5 digit numbers each containing both members of one confusable pair (the main case)
+      - 2-3 digit numbers, same constraint (small-context pressure)
+      - bare digit pairs / triplets (e.g. "56", "656")
+      - single confusable digit (worst-case shape recognition)
+      - random 2-5 digit numbers (so the model doesn't just learn "always has a 5 or 6")
+    """
+    kind = random.choices(
+        ["pair_long", "pair_short", "pair_alone", "single", "random"],
+        weights=[0.30, 0.22, 0.13, 0.15, 0.20],
+    )[0]
+
+    if kind == "single":
+        return random.choice("3456890")  # confusable digits over-represented
+
+    if kind == "random":
+        length = random.randint(2, 5)
+        digits = [str(random.randint(0, 9)) for _ in range(length)]
+        digits[0] = _safe_first_digit(digits[0])
+        return "".join(digits)
+
+    a, b = random.choice(CONFUSABLE_PAIRS)
+    if kind == "pair_alone":
+        seq = [a, b]
+        if random.random() < 0.5:
+            seq.reverse()
+        # Occasionally triple it to stress repetition: "566", "565", "655"
+        if random.random() < 0.3:
+            seq.append(random.choice([a, b]))
+        return "".join(seq)
+
+    length = random.choice([4, 5]) if kind == "pair_long" else random.choice([2, 3])
+    digits = [str(random.randint(0, 9)) for _ in range(length)]
+    if length >= 2:
+        positions = random.sample(range(length), 2)
+        digits[positions[0]] = a
+        digits[positions[1]] = b
+    digits[0] = _safe_first_digit(digits[0])
+    return "".join(digits)
 
 
 def gen_mixed() -> str:
@@ -269,6 +344,9 @@ def main() -> None:
     ap.add_argument("--out-dir", default=str(OUT_DIR_DEFAULT))
     ap.add_argument("--manifest", default=str(MANIFEST_DEFAULT))
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--mode", choices=["full", "digits-hard"], default="full",
+                    help="full = original mixed distribution; digits-hard = stage-2 "
+                         "supplementary set biased toward confusable digits (5/6, 3/8, 0/8, 9/4)")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -278,9 +356,13 @@ def main() -> None:
     manifest_path = Path(args.manifest)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    fonts = [f for f in FONTS_WIN if Path(f).exists()]
+    # Prefer Windows fonts when present (matches Stage 1 generation environment); fall back to
+    # the Linux Noto CJK family installed in the docker training image so this can also run
+    # on EC2 inside the container. Different glyph shapes between the two — flag in summary
+    # if you mix Stage 1 (Windows) and Stage 2 (Linux) data.
+    fonts = [f for f in FONTS_WIN + FONTS_LINUX if Path(f).exists()]
     if not fonts:
-        raise SystemExit("No CJK fonts found at expected Windows paths")
+        raise SystemExit("No CJK fonts found — neither Windows paths nor /usr/share/fonts/opentype/noto/")
     print(f"Using {len(fonts)} fonts")
 
     charset = load_charset()
@@ -288,20 +370,46 @@ def main() -> None:
     rooms = [r for r in rooms if _is_valid_for_charset(r, charset)]
     print(f"Room corpus: {len(rooms)} valid strings (after charset filter)")
 
-    # Distribution of N total samples
     n = args.count
-    n_dim = int(n * 0.40)
-    n_room = int(n * 0.33)
-    n_mixed = int(n * 0.10)
-    n_short_jp = int(n * 0.12)
-    n_noise = n - (n_dim + n_room + n_mixed + n_short_jp)
-    print(f"Plan: {n_dim} dim / {n_room} room / {n_mixed} mixed / {n_short_jp} short-jp / {n_noise} noise")
+
+    if args.mode == "full":
+        # Existing behaviour: mixed-domain training set.
+        n_dim = int(n * 0.40)
+        n_room = int(n * 0.33)
+        n_mixed = int(n * 0.10)
+        n_short_jp = int(n * 0.12)
+        n_noise = n - (n_dim + n_room + n_mixed + n_short_jp)
+        plan = [("dim", n_dim, gen_dim, False),
+                ("room", n_room, lambda: random.choice(rooms), False),
+                ("mixed", n_mixed, gen_mixed, False),
+                ("short_jp", n_short_jp, lambda: random.choice(rooms), False),
+                ("noise", n_noise, None, False)]
+        print(f"Plan (full): {n_dim} dim / {n_room} room / {n_mixed} mixed / "
+              f"{n_short_jp} short-jp / {n_noise} noise")
+    else:
+        # Stage-2: confusable-digit-heavy. Keep some non-digit content to prevent the
+        # model forgetting room names / ㎡ patterns.
+        n_digits_hard = int(n * 0.60)
+        n_dim = int(n * 0.25)
+        n_room = n - (n_digits_hard + n_dim)   # ~15%
+        plan = [("digits_hard", n_digits_hard, gen_digits_hard, True),
+                ("dim", n_dim, gen_dim, True),
+                ("room", n_room, lambda: random.choice(rooms), False)]
+        print(f"Plan (digits-hard): {n_digits_hard} digits-hard / {n_dim} dim / {n_room} room")
 
     proposals = []
 
-    def emit(text: str, source: str, idx: int) -> None:
+    def emit(text: str, source: str, idx: int, prefer_small: bool) -> None:
         font_path = random.choice(fonts)
-        font_size = random.randint(18, 34)
+        # 5/6 confusion is worst at small scales; bias the digit-heavy buckets toward
+        # font sizes that recreate that regime in synthetic data.
+        if prefer_small:
+            font_size = random.choices(
+                [14, 16, 18, 20, 22, 24, 28, 32],
+                weights=[15, 18, 18, 16, 12, 10, 6, 5],
+            )[0]
+        else:
+            font_size = random.randint(18, 34)
         pad = (random.randint(4, 10), random.randint(3, 7))
         bg = _rand_bg()
         try:
@@ -317,42 +425,38 @@ def main() -> None:
         proposals.append({
             "id": f"syn__{source}__{idx:05d}",
             "source_image": "synthetic",
-            "crop_path": f"synthetic/{crop_name}",
+            "crop_path": f"{out_dir.name}/{crop_name}",
             "bbox_px": [0, 0, img.size[0], img.size[1]],
             "det_score": 1.0,
             "proposed_label": text,
-            "match_source": source,           # "dim" / "room" / "mixed" / "short_jp" / "noise"
+            "match_source": source,
             "match_distance_mm": None,
         })
 
-    print("Generating dimensions...")
-    for i in range(n_dim):
-        emit(gen_dim(), "dim", i)
-    print("Generating room names...")
-    for i in range(n_room):
-        emit(random.choice(rooms), "room", i)
-    print("Generating mixed measurements...")
-    for i in range(n_mixed):
-        emit(gen_mixed(), "mixed", i)
-    print("Generating short Japanese...")
-    for i in range(n_short_jp):
-        emit(random.choice(rooms), "short_jp", i)   # subsamples corpus again — different aug
-    print("Generating noise...")
-    for i in range(n_noise):
-        img, lbl = _render_noise()
-        crop_name = f"noise_{i:05d}.png"
-        if not _imwrite_unicode(out_dir / crop_name, img):
+    for source, count, gen_fn, prefer_small in plan:
+        if count <= 0:
             continue
-        proposals.append({
-            "id": f"syn__noise__{i:05d}",
-            "source_image": "synthetic",
-            "crop_path": f"synthetic/{crop_name}",
-            "bbox_px": [0, 0, img.size[0], img.size[1]],
-            "det_score": 1.0,
-            "proposed_label": lbl,
-            "match_source": "noise",
-            "match_distance_mm": None,
-        })
+        if source == "noise":
+            print("Generating noise...")
+            for i in range(count):
+                img, lbl = _render_noise()
+                crop_name = f"noise_{i:05d}.png"
+                if not _imwrite_unicode(out_dir / crop_name, img):
+                    continue
+                proposals.append({
+                    "id": f"syn__noise__{i:05d}",
+                    "source_image": "synthetic",
+                    "crop_path": f"{out_dir.name}/{crop_name}",
+                    "bbox_px": [0, 0, img.size[0], img.size[1]],
+                    "det_score": 1.0,
+                    "proposed_label": lbl,
+                    "match_source": "noise",
+                    "match_distance_mm": None,
+                })
+        else:
+            print(f"Generating {source} ({count})...")
+            for i in range(count):
+                emit(gen_fn(), source, i, prefer_small)
 
     manifest_path.write_text(json.dumps(proposals, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\nGenerated {len(proposals)} crops -> {out_dir}")

@@ -31,9 +31,13 @@ GEN_DIR = REPO_ROOT / "training" / "generated"
 PROPOSALS_JSON = GEN_DIR / "proposals.json"
 DECISIONS_JSON = GEN_DIR / "decisions.json"
 SYNTHETIC_JSON = GEN_DIR / "synthetic_proposals.json"
+SYNTHETIC_STAGE2_JSON = GEN_DIR / "synthetic_stage2_proposals.json"
 TRAIN_LIST = GEN_DIR / "train_list.txt"
 VAL_LIST = GEN_DIR / "val_list.txt"
+TRAIN_LIST_STAGE2 = GEN_DIR / "train_list_stage2.txt"
+VAL_LIST_STAGE2 = GEN_DIR / "val_list_stage2.txt"
 SUMMARY_JSON = GEN_DIR / "train_data_summary.json"
+SUMMARY_JSON_STAGE2 = GEN_DIR / "train_data_summary_stage2.json"
 
 
 def _load_charset() -> set[str]:
@@ -83,20 +87,21 @@ def collect_real_samples() -> list[tuple[str, str, str]]:
     return out
 
 
-def collect_synthetic_samples() -> list[tuple[str, str, str]]:
-    """Returns list of (crop_path, label, kind) for every synthetic sample."""
-    if not SYNTHETIC_JSON.exists():
-        print(f"[warn] {SYNTHETIC_JSON} missing — skipping synthetic samples")
+def collect_synthetic_samples(manifest: Path = SYNTHETIC_JSON,
+                              kind_prefix: str = "synth") -> list[tuple[str, str, str]]:
+    """Returns list of (crop_path, label, kind) for every synthetic sample in *manifest*."""
+    if not manifest.exists():
+        print(f"[warn] {manifest} missing — skipping synthetic samples")
         return []
     out = []
-    for p in json.loads(SYNTHETIC_JSON.read_text(encoding="utf-8")):
+    for p in json.loads(manifest.read_text(encoding="utf-8")):
         label = p.get("proposed_label", "")
         if not label and p.get("match_source") != "noise":
             # noise samples have label " "; everything else needs non-empty
             continue
         if not label:
             label = " "
-        out.append((p["crop_path"], label, f"synth-{p.get('match_source','?')}"))
+        out.append((p["crop_path"], label, f"{kind_prefix}-{p.get('match_source','?')}"))
     return out
 
 
@@ -111,17 +116,43 @@ def main() -> None:
     ap.add_argument("--val-fraction", type=float, default=0.1,
                     help="Fraction held out for validation (default 0.1)")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--stage", type=int, choices=[1, 2], default=1,
+                    help="1 (default) = original train_list.txt from real + full synthetic. "
+                         "2 = stage-2 train_list_stage2.txt = real + 50%% of stage-1 synthetic "
+                         "(forgetting prevention) + 100%% of synthetic_stage2_proposals.json "
+                         "(digits-hard supplementary).")
+    ap.add_argument("--stage2-keep-fraction", type=float, default=0.5,
+                    help="In --stage 2 mode, fraction of stage-1 synthetic to keep (default 0.5)")
     args = ap.parse_args()
 
     random.seed(args.seed)
 
     real = collect_real_samples()
-    syn = collect_synthetic_samples()
+    syn = collect_synthetic_samples(SYNTHETIC_JSON, kind_prefix="synth")
 
     print(f"Real reviewed samples: {len(real)}")
-    print(f"Synthetic samples:     {len(syn)}")
+    print(f"Stage-1 synthetic:     {len(syn)}")
 
-    all_samples = real + syn
+    if args.stage == 2:
+        # Subsample stage-1 synthetic to prevent forgetting without overwhelming the new
+        # digit-hard data. Random-sample but seeded for reproducibility.
+        random.shuffle(syn)
+        keep = max(1, int(len(syn) * args.stage2_keep_fraction))
+        syn = syn[:keep]
+        print(f"Stage-1 synthetic kept: {len(syn)} ({args.stage2_keep_fraction:.0%})")
+
+        if not SYNTHETIC_STAGE2_JSON.exists():
+            raise SystemExit(
+                f"--stage 2 requires {SYNTHETIC_STAGE2_JSON}. Run "
+                f"`generate_synthetic.py --mode digits-hard --out-dir training/generated/synthetic_stage2 "
+                f"--manifest training/generated/synthetic_stage2_proposals.json` first.")
+        syn2 = collect_synthetic_samples(SYNTHETIC_STAGE2_JSON, kind_prefix="syn2")
+        print(f"Stage-2 synthetic:     {len(syn2)}")
+        all_samples = real + syn + syn2
+        train_path, val_path, summary_path = TRAIN_LIST_STAGE2, VAL_LIST_STAGE2, SUMMARY_JSON_STAGE2
+    else:
+        all_samples = real + syn
+        train_path, val_path, summary_path = TRAIN_LIST, VAL_LIST, SUMMARY_JSON
 
     charset = _load_charset()
     all_samples, dropped = _drop_oov(all_samples, charset)
@@ -139,20 +170,20 @@ def main() -> None:
     val = all_samples[:n_val]
     train = all_samples[n_val:]
 
-    write_list(TRAIN_LIST, train)
-    write_list(VAL_LIST, val)
+    write_list(train_path, train)
+    write_list(val_path, val)
 
-    # Summary per kind
     from collections import Counter
     train_kinds = Counter(k for _, _, k in train)
     val_kinds = Counter(k for _, _, k in val)
     print()
-    print(f"Train: {len(train)} samples -> {TRAIN_LIST}")
+    print(f"Train: {len(train)} samples -> {train_path}")
     for k, n in sorted(train_kinds.items()): print(f"  {k:25s} {n}")
-    print(f"\nVal:   {len(val)} samples -> {VAL_LIST}")
+    print(f"\nVal:   {len(val)} samples -> {val_path}")
     for k, n in sorted(val_kinds.items()): print(f"  {k:25s} {n}")
 
-    SUMMARY_JSON.write_text(json.dumps({
+    summary_path.write_text(json.dumps({
+        "stage": args.stage,
         "train_total": len(train),
         "val_total": len(val),
         "train_by_kind": dict(train_kinds),
@@ -160,7 +191,7 @@ def main() -> None:
         "seed": args.seed,
         "val_fraction": args.val_fraction,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\nSummary: {SUMMARY_JSON}")
+    print(f"\nSummary: {summary_path}")
 
 
 if __name__ == "__main__":
