@@ -40,3 +40,8 @@ test_tipc/web/node_modules/
 .worktrees/
 
 .claude/
+
+# v5 training assets — large ONNX base models and proprietary customer plans.
+# See v5_training/README.md for the expected layout and where to obtain them.
+/v5_training/*
+!/v5_training/README.md
