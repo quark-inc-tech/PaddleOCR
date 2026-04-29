@@ -1,0 +1,76 @@
+# Training image for AssessMeister rec_new fine-tune.
+# Goal: identical behaviour on local Win11+RTX 5060 (Blackwell sm_120) and EC2 g5.xlarge (A10G).
+# The PaddleOCR repo is mounted at /workspace/PaddleOCR at runtime, NOT baked in.
+
+# CUDA 12.6 + cuDNN matches PaddlePaddle 3.0's targeted runtime. For Blackwell support we rely
+# on the nightly Paddle wheel below (cu126 nightlies sometimes include sm_120 PTX).
+FROM nvidia/cuda:12.6.0-cudnn-devel-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+# System deps:
+# - python3.10 + venv tools
+# - git/wget/curl for fetching pretrained weights or extra resources
+# - libgl/libglib/etc for opencv-python-headless
+# - fonts-noto-cjk: free Noto Sans CJK fonts for synthetic Japanese text rendering
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.10 python3.10-distutils python3.10-venv python3-pip \
+        git wget curl ca-certificates \
+        libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+        fonts-noto-cjk fonts-noto-cjk-extra \
+        zlib1g-dev libjpeg-dev libpng-dev libfreetype6-dev libtiff-dev libwebp-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN ln -sf /usr/bin/python3.10 /usr/local/bin/python && \
+    ln -sf /usr/bin/python3.10 /usr/local/bin/python3 && \
+    python -m pip install --upgrade pip setuptools wheel
+
+# PaddlePaddle GPU.
+# Default: stable 3.0.0 cu126 — battle-tested, what we use on EC2 (T4/A10G/L4/V100).
+# Opt in to the nightly with --build-arg PADDLE_CHANNEL=nightly. The nightly was added to
+# chase Blackwell sm_120 support but only basic ops work; CTC training crashes due to the
+# bundled THRUST/CUB lacking sm_120. Stable is the right default for any non-Blackwell GPU.
+ARG PADDLE_CHANNEL=stable
+RUN if [ "$PADDLE_CHANNEL" = "nightly" ]; then \
+        pip install --pre paddlepaddle-gpu \
+            -i https://www.paddlepaddle.org.cn/packages/nightly/cu126/ ; \
+    else \
+        pip install paddlepaddle-gpu==3.0.0 \
+            -i https://www.paddlepaddle.org.cn/packages/stable/cu126/ ; \
+    fi
+
+# PaddleOCR runtime + training deps.
+# numpy/pillow/opencv-python-headless: data
+# pyyaml/shapely/pyclipper/lmdb/tqdm/visualdl: PaddleOCR train.py
+# rapidfuzz: text-similarity metric
+# onnx/onnxruntime/paddle2onnx: export step
+# trdg: TextRecognitionDataGenerator for synthetic samples
+RUN pip install \
+        "numpy<2" \
+        "pillow>=10,<12" \
+        opencv-python-headless \
+        pyyaml \
+        shapely \
+        pyclipper \
+        lmdb \
+        tqdm \
+        visualdl \
+        rapidfuzz \
+        onnx \
+        onnxruntime \
+        paddle2onnx \
+        trdg \
+        scikit-image \
+        albumentations \
+        albucore \
+        cython \
+        requests
+
+WORKDIR /workspace/PaddleOCR
+
+# Default: print environment info. Override with `docker run ... <command>`.
+CMD ["python", "-c", "import paddle, sys; print('Python:', sys.version); print('Paddle:', paddle.__version__); paddle.utils.run_check()"]
