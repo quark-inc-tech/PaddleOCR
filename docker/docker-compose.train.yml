@@ -62,3 +62,15 @@ services:
       -c configs/rec/multi_language/rec_new_finetune_stage2.yml
       -o Global.checkpoints=./training/output/rec_new_finetune_stage2/best_accuracy
          Global.save_inference_dir=./training/output/inference/rec_new_stage2
+
+  # End-to-end PP-OCRv5 server fine-tune + INT8 ONNX quantize for AssessMeister.
+  # See v5_training/fine_tune_agent_guide.md for the runbook this script
+  # automates step-by-step. Idempotent: each stage skips if its marker file
+  # exists. Rerun a stage with FORCE=1.
+  fine-tune-japan-pipeline:
+    <<: *base
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONIOENCODING=utf-8
+      - FORCE=${FORCE:-}
+    command: bash v5_training/fine_tune.sh

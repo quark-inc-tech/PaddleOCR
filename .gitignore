@@ -46,5 +46,6 @@ test_tipc/web/node_modules/
 # Tooling (scripts/) and docs are tracked; data subtrees are not.
 /v5_training/*
 !/v5_training/README.md
+!/v5_training/fine_tune_agent_guide.md
 !/v5_training/scripts/
 /v5_training/scripts/__pycache__/

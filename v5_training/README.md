@@ -229,8 +229,7 @@ records it finds, so it works on any output directory:
 python v5_training/scripts/generate_synthetic.py --count 20 --seed 1
 
 # 2. View at http://localhost:8080/
-python v5_training/scripts/build_gt_preview.py \
-    --serve-only --out v5_training/output/synthetic
+python v5_training/scripts/build_gt_preview.py --serve-only --out v5_training/output/synthetic
 ```
 
 Saves on a synthetic plan land in `output/synthetic/json_curated/` (the server
