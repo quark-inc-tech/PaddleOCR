@@ -31,40 +31,42 @@ docker compose -f docker/docker-compose.train.yml run --rm shell
 
 Drops you in `/workspace/PaddleOCR` with the repo mounted live.
 
-## Run training
-
-After data prep is done (see `../training/README.md` once those scripts exist):
+## Available compose services
 
 ```bash
-# Stage 1: synthetic pre-train (~10 hr on A10G)
-docker compose -f docker/docker-compose.train.yml run --rm train-stage1
-
-# Stage 2: real-data fine-tune (~2 hr on A10G)
-docker compose -f docker/docker-compose.train.yml run --rm train-stage2
-
-# Export trained checkpoint to Paddle inference dir, then to ONNX
-docker compose -f docker/docker-compose.train.yml run --rm export-rec-new
+docker compose -f docker/docker-compose.train.yml run --rm <service>
 ```
+
+| Service | What it runs |
+| --- | --- |
+| `gpu-check` | `paddle.utils.run_check()` — confirms GPU is wired through |
+| `shell` | Interactive bash in `/workspace/PaddleOCR` with the repo mounted |
+| `train-finetune` | `tools/train.py -c configs/rec/multi_language/rec_new_finetune.yml` |
+| `train-finetune-stage2` | Stage-2 rec fine-tune (real data) |
+| `export-rec-new` | Export trained rec to Paddle inference dir |
+| `export-rec-new-stage2` | Same, for stage-2 checkpoint |
+| `fine-tune-japan-pipeline` | **Full PP-OCRv5 server fine-tune + INT8 ONNX quantize** end-to-end (runs `v5_training/fine_tune.sh` — see [v5_training/fine_tune_agent_guide.md](../v5_training/fine_tune_agent_guide.md)). Idempotent; rerun a stage with `FORCE=1`. |
 
 ## Why this layout
 
 - **Repo is mounted, not COPY'd** — code changes don't trigger image rebuilds. Same image works for dev iteration and production training.
-- **No data baked into the image** — `training/source/` is in the repo (small, ~30 MB) and `training/generated/` is git-ignored (regenerated on demand from scripts).
-- **GPU passthrough via `deploy.resources` block** — works on Docker Compose v2+ with the nvidia-container-toolkit installed (Docker Desktop ships this on Windows; EC2 NVIDIA Deep Learning AMI has it pre-installed).
+- **No data baked into the image** — `v5_training/data/` ships with the repo (small) and `v5_training/output/` + `v5_training/training_data/` are git-ignored (regenerated on demand from scripts, or operator-supplied).
+- **GPU passthrough via `deploy.resources` block** — works on Docker Compose v2+ with the nvidia-container-toolkit installed (Docker Desktop ships this on Windows; EC2 NVIDIA Deep Learning AMI has it pre-installed; vanilla Ubuntu AMIs need ~5 min of manual setup — see [v5_training/fine_tune_agent_guide.md §2.1](../v5_training/fine_tune_agent_guide.md)).
 
 ## EC2 deployment
 
 ```bash
-# On a fresh g5.xlarge with NVIDIA Deep Learning AMI:
+# On a fresh g5.xlarge with NVIDIA Deep Learning AMI (or after running the
+# §2.1 prereq install on a vanilla Ubuntu 24.04 AMI):
 git clone <fork-url> && cd PaddleOCR
+
+# Drop the operator-supplied inputs in place:
+#   v5_training/base_models/{det,rec}_v5_server_base.onnx + ppocr_keys_v5_server_base.txt
+#   v5_training/training_data/*.asm
+#   v5_training/output/gt-asm-preview/json_curated/*.json   (hand-corrected GT)
+
 docker compose -f docker/docker-compose.train.yml build
-docker compose -f docker/docker-compose.train.yml run --rm shell -c "
-  python training/scripts/extract_asm_crops.py &&
-  python training/scripts/generate_synthetic_dimensions.py &&
-  python training/scripts/generate_synthetic_room_names.py &&
-  python training/scripts/build_train_lists.py
-"
-docker compose -f docker/docker-compose.train.yml run --rm train-stage1
-docker compose -f docker/docker-compose.train.yml run --rm train-stage2
-docker compose -f docker/docker-compose.train.yml run --rm export-rec-new
+docker compose -f docker/docker-compose.train.yml run --rm gpu-check
+docker compose -f docker/docker-compose.train.yml run --rm fine-tune-japan-pipeline
+# → release artefacts land in v5_training/output/release/
 ```

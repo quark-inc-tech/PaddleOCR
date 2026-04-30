@@ -1,16 +1,23 @@
 # v5 training assets
 
-This directory holds the inputs for the PP-OCRv5 server fine-tuning pipeline.
-The data files (ONNX base models and `.asm` customer plans) are NOT tracked in
-git — they are either too large for GitHub's 100 MB per-file limit or
-proprietary. The committed parts are this README and the `scripts/` tooling.
+This directory holds the inputs for the PP-OCRv5 server fine-tuning pipeline
+that produces a Japanese-only floor-plan OCR model bundle for AssessMeister.
+The end-to-end runbook lives in [fine_tune_agent_guide.md](fine_tune_agent_guide.md).
+
+The big data files (ONNX base models, `.asm` customer plans, generated
+synthetic plans, training checkpoints) are NOT tracked in git — they are
+either too large for GitHub's 100 MB per-file limit or proprietary. The
+committed parts are this README, the agent runbook, the `scripts/` tooling,
+and the `data/` sources (vocabulary + Joyo kanji list).
 
 The repo-root `.gitignore` rule:
 
 ```
 /v5_training/*
 !/v5_training/README.md
+!/v5_training/fine_tune_agent_guide.md
 !/v5_training/scripts/
+!/v5_training/data/
 ```
 
 ## Expected layout
@@ -18,9 +25,20 @@ The repo-root `.gitignore` rule:
 ```
 v5_training/
 ├── README.md                                   (tracked)
+├── fine_tune_agent_guide.md                    (tracked) end-to-end runbook
 ├── scripts/                                    (tracked)
-│   └── build_gt_preview.py                     extracts per-floor JPEGs +
-│                                               annotations from each .asm
+│   ├── build_gt_preview.py                     extracts per-floor JPEGs +
+│   │                                           annotations from each .asm
+│   ├── build_japan_charset.py                  composes ppocr_keys_v5_japan.txt
+│   │                                           from data/ sources + curated GT
+│   └── generate_synthetic.py                   2 000-plan synthetic generator
+│                                               (75% vocab + 25% random-char filler)
+├── data/                                       (tracked)
+│   ├── floor_plan_vocabulary.py                718 canonical floor-plan room
+│   │                                           phrases across 10 categories
+│   ├── joyo_kanji.txt                          2 136 Joyo kanji (charset source)
+│   └── jinmeiyo_kanji.txt                      650 Jinmeiyo (name) kanji
+│                                               — reserve, NOT in default charset
 ├── base_models/                                (ignored)
 │   ├── det_v5_server_base.onnx                 ~85 MB  detection base model
 │   ├── rec_v5_server_base.onnx                 ~81 MB  recognition base model
@@ -36,11 +54,16 @@ v5_training/
 │   └── …                                       any number of .asm files,
 │                                               flat or in subdirs (rglob'd)
 └── output/                                     (ignored)
-    └── gt-asm-preview/                         produced by build_gt_preview.py
-        ├── index.html                          dark-theme curator UI
-        ├── images/<project>_floor_<n>.jpg      per-floor JPEG (extracted as-is)
-        ├── json/<project>_floor_<n>.json       auto-generated assumed bboxes
-        └── json_curated/<project>_floor_<n>.json  manual edits saved here
+    ├── gt-asm-preview/                         produced by build_gt_preview.py
+    │   ├── index.html                          dark-theme curator UI
+    │   ├── images/<project>_floor_<n>.jpg      per-floor JPEG (extracted as-is)
+    │   ├── json/<project>_floor_<n>.json       auto-generated assumed bboxes
+    │   └── json_curated/<project>_floor_<n>.json  manual edits saved here
+    ├── synthetic/                              produced by generate_synthetic.py
+    │   ├── images/synth_NNNN.jpg               2 000 generated floor plans
+    │   └── json/synth_NNNN.json                matching annotation records
+    └── release/                                produced by build_japan_charset.py
+        └── ppocr_keys_v5_japan.txt             2 767 chars (the rec output dict)
 ```
 
 ## How to populate
@@ -156,12 +179,47 @@ Interaction:
 - **Esc** deselects.
 - Header checkboxes toggle visibility of all bboxes / all text overlays.
 
+## Vocabulary + charset (data/ directory)
+
+The rec model's output charset and the synthetic generator's room-name
+vocabulary are both sourced from files under `data/`:
+
+- **`data/floor_plan_vocabulary.py`** — 718 canonical Japanese floor-plan
+  phrases organised in 10 categories (residential 143, office 138,
+  commercial 82, industrial 87, medical 76, educational 59, hospitality 55,
+  public 35, floor labels 80, abbreviations 38). The `flatten()` helper
+  returns the deduped union. Extend a category list to add new vocabulary;
+  no other code change is required.
+- **`data/joyo_kanji.txt`** — the 2 136 official Joyo kanji (常用漢字, 2010
+  reform). One char per line, UTF-8. This is the kanji backbone of the
+  charset — every Japanese newspaper, official document, and architectural
+  plan effectively limits itself to this set.
+- **`data/jinmeiyo_kanji.txt`** — the 650 Jinmeiyo (人名漢字) name kanji.
+  Reserve list, **not** included in the default charset. If you find real-
+  plan labels with name kanji being misread, append the missing chars to
+  `build_japan_charset.py`'s sources.
+
+Build the rec output dictionary:
+
+```bash
+python v5_training/scripts/build_japan_charset.py
+# → v5_training/output/release/ppocr_keys_v5_japan.txt  (2 767 characters)
+# Composition: 88 hiragana + 95 katakana + 59 halfwidth katakana +
+#              94 fullwidth Latin/digits + 95 ASCII printable +
+#              31 CJK punctuation + 248 measurement/symbol +
+#              2 140 CJK kanji (Joyo + floor-plan extras)
+```
+
+The PaddleOCR rec head adds `+1` for the CTC blank automatically; with
+`use_space_char: true` it adds another `+1`. **Final classifier output
+dimension = 2 767 + 2 = 2 769 logits.**
+
 ## Synthetic data generator
 
 `scripts/generate_synthetic.py` produces new floor-plan-like training images
-that draw their vocabulary (room names + dimension callouts) from the curated
-JSONs in `output/gt-asm-preview/json_curated/`. Use it to bulk up the rec
-fine-tune set with adversarial samples.
+that draw their vocabulary from a union of the curated AssessMeister GT and
+the canonical `data/floor_plan_vocabulary.py` (~759 unique phrases). Use it
+to bulk up the rec fine-tune set with adversarial samples.
 
 ```bash
 python v5_training/scripts/generate_synthetic.py --count 50 --seed 1
@@ -169,13 +227,26 @@ python v5_training/scripts/generate_synthetic.py --count 50 --seed 1
 # → v5_training/output/synthetic/json/synth_NNNN.json
 ```
 
+**Sampling strategy** (each room placement on each plan):
+
+- **75 %**: `rng.choice(rooms)` from the 759-phrase vocabulary pool.
+- **25 %**: `random_filler_string()` drawing from the 2 282 charset
+  characters that don't appear in any vocab/measurement phrase. This
+  guarantees every charset logit gets gradient signal during rec training,
+  preventing the CRNN-with-CTC failure mode where dead logits drift
+  arbitrarily at inference.
+
 Each invocation generates `--count` plans, each with a unique random layout:
 
 - Building footprint: random rectangle with optional notch/wing for irregular
   outlines. Recursive partition into 4–10 rooms, each labelled with a sampled
   name (mixed orientation: tall rooms get rotated CCW labels).
-- Multiple Japanese fonts cycled per text element (Yu Gothic, Meiryo, MS
-  Gothic, MS Mincho, BIZ-UD families).
+- Multiple Japanese fonts cycled per text element. On Linux the script
+  uses `fonts-noto-cjk` / `fonts-noto-cjk-extra` (Noto Sans CJK Regular /
+  Medium / Bold / DemiLight / Light + Noto Serif CJK Regular / Medium /
+  Bold = 8 fonts). On Windows it uses Yu Gothic, Meiryo, MS Gothic, MS
+  Mincho, BIZ-UD families. Both font sets ship as `.ttc` files that
+  cover the full Joyo + hiragana + katakana ranges.
 - Realistic decorations: door arcs, stair tread lines, diagonal hatch fills
   (tatami / tile feel), section markers (A-A', B-B') with dashed lines and
   circle endpoints.

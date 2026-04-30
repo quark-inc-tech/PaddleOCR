@@ -59,7 +59,9 @@ SOURCE_STEMS = [
     "05_【木造】事務所_floor_1",
 ]
 
-# Fonts that ship with Windows and cover Japanese glyphs.
+# Fonts that cover Japanese glyphs. Windows paths used on dev boxes; the
+# Linux paths below match `fonts-noto-cjk` / `fonts-noto-cjk-extra` packages
+# (the same ones the training Docker image installs).
 FONT_CANDIDATES = [
     r"C:\Windows\Fonts\YuGothM.ttc",
     r"C:\Windows\Fonts\YuGothR.ttc",
@@ -71,10 +73,50 @@ FONT_CANDIDATES = [
     r"C:\Windows\Fonts\BIZ-UDGothicR.ttc",
     r"C:\Windows\Fonts\BIZ-UDGothicB.ttc",
     r"C:\Windows\Fonts\BIZ-UDMinchoM.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Light.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
 ]
 
 
 # --- Vocabulary loading ----------------------------------------------------
+
+def _load_canonical_vocab() -> list[str]:
+    """Load the canonical Japanese floor-plan vocabulary (~600+ phrases).
+
+    Returns [] if the data file isn't available — older curated-only behaviour
+    still works as a fallback. The returned phrases are unioned with the
+    curated rooms, so a curated phrase that isn't in the canonical list still
+    contributes to training (and vice-versa).
+    """
+    data_dir = Path(__file__).resolve().parent.parent / "data"
+    if not (data_dir / "floor_plan_vocabulary.py").exists():
+        return []
+    sys.path.insert(0, str(data_dir))
+    try:
+        import floor_plan_vocabulary as fpv
+        return list(fpv.flatten())
+    except ImportError:
+        return []
+
+
+def _load_charset() -> list[str]:
+    """Load the rec model's full output charset (build_japan_charset.py output).
+
+    Used to compute the **filler char pool** — characters in the charset that
+    do NOT appear in any vocabulary/measurement phrase. Returning [] disables
+    the random-char filler pass and synth runs with vocab phrases only.
+    """
+    p = Path(__file__).resolve().parent.parent / "output" / "release" / "ppocr_keys_v5_japan.txt"
+    if not p.exists():
+        return []
+    return [c for c in p.read_text(encoding="utf-8").splitlines() if c]
+
 
 def load_vocab(curated_dir: Path) -> dict:
     rooms: list[str] = []
@@ -94,12 +136,57 @@ def load_vocab(curated_dir: Path) -> dict:
                 rooms.append(t)
             elif a.get("type") == "measurement":
                 measurements.append(t)
-    if not rooms or not measurements:
+
+    # Union curated rooms with the canonical 600+ floor-plan vocabulary so the
+    # rec model trains on lexical breadth far beyond the 9 curated samples.
+    canonical = _load_canonical_vocab()
+    seen = set(rooms)
+    rooms_extended = list(rooms)
+    for phrase in canonical:
+        if phrase and phrase not in seen:
+            seen.add(phrase)
+            rooms_extended.append(phrase)
+
+    if not rooms_extended or not measurements:
         raise SystemExit(
             f"no vocabulary found under {curated_dir}; "
             f"populate the curated JSONs first"
         )
-    return {"rooms": rooms, "measurements": measurements, "sources": used}
+
+    # Compute the filler char pool: every char in the rec model's output
+    # charset that does NOT already appear in some vocab or measurement phrase.
+    # The synthetic generator draws a small fraction of room placements as
+    # random strings from this pool so every charset character sees gradient
+    # signal during training, not just the ones lucky enough to land in a
+    # vocab word.
+    vocab_chars: set[str] = set()
+    for phrase in rooms_extended + measurements:
+        vocab_chars.update(phrase)
+    full_charset = _load_charset()
+    filler_chars: list[str] = [c for c in full_charset if c not in vocab_chars]
+
+    return {
+        "rooms": rooms_extended,
+        "measurements": measurements,
+        "sources": used,
+        "canonical_count": len(canonical),
+        "curated_room_count": len(rooms),
+        "filler_chars": filler_chars,
+    }
+
+
+def random_filler_string(rng: random.Random, pool: list[str],
+                         min_len: int = 2, max_len: int = 8) -> str:
+    """Synthesise a label-like string from chars NOT used in vocab phrases.
+
+    The string mixes glyphs the model would otherwise see ~zero training
+    examples of. Length is biased short (2-8 chars) to look like a typical
+    floor-plan callout (room code, abbreviation, custom label).
+    """
+    if not pool:
+        return ""
+    n = rng.randint(min_len, max_len)
+    return "".join(rng.choices(pool, k=n))
 
 
 def available_fonts() -> list[str]:
@@ -596,13 +683,28 @@ def synthesise_plan(plan_id: int, rng: random.Random, vocab: dict,
 
     annotations: list[dict] = []
 
-    # Place room labels
+    # Place room labels.
+    #
+    # Sampling strategy: with probability 0.75 draw from the curated +
+    # canonical room-name vocabulary (~720 phrases). With probability 0.25
+    # synthesise a random label from charset chars NOT used in any vocab
+    # phrase. The random pass is what guarantees gradient signal for every
+    # character in the rec head — without it, ~2 000 of the 2 700 charset
+    # logits would never appear in any training label and would learn
+    # nothing useful.
+    filler_pool = vocab.get("filler_chars") or []
+    USE_FILLER_PROB = 0.25 if filler_pool else 0.0
     for rect in rooms_rects:
         x0, y0, x1, y1 = rect
         rw, rh = x1 - x0, y1 - y0
         if rw < 80 or rh < 60:
             continue
-        text = rng.choice(vocab["rooms"])
+        if rng.random() < USE_FILLER_PROB:
+            text = random_filler_string(rng, filler_pool, min_len=2, max_len=8)
+            if not text:  # pool empty after filtering — fall back to vocab
+                text = rng.choice(vocab["rooms"])
+        else:
+            text = rng.choice(vocab["rooms"])
         # Decide rotation: taller-than-wide rooms with longish text → rotate.
         rotated = rh > 1.4 * rw and len(text) >= 2 and rng.random() < 0.7
         # Heavily biased toward smaller text (~60 % of rooms) so the OCR model
@@ -928,10 +1030,16 @@ def main() -> int:
     vocab = load_vocab(curated)
     fonts = available_fonts()
     print(
-        f"vocabulary: {len(vocab['rooms'])} room phrases, "
-        f"{len(vocab['measurements'])} measurement phrases "
-        f"(from {len(vocab['sources'])} curated files)"
+        f"vocabulary: {len(vocab['rooms'])} room phrases "
+        f"({vocab.get('curated_room_count', 0)} from {len(vocab['sources'])} curated, "
+        f"{vocab.get('canonical_count', 0)} from canonical floor_plan_vocabulary), "
+        f"{len(vocab['measurements'])} measurements"
     )
+    if vocab.get("filler_chars"):
+        print(
+            f"filler:     {len(vocab['filler_chars'])} chars not in vocab "
+            f"(25% of room placements draw from this pool to broaden char coverage)"
+        )
     print(f"fonts:      {len(fonts)} ({', '.join(Path(f).name for f in fonts)})")
 
     rng = random.Random(args.seed)

@@ -2,9 +2,11 @@
 
 End-to-end automated workflow for an EC2 agent to fine-tune **PP-OCRv5
 server detection** and **PP-OCRv5 server recognition** on AssessMeister
-floor-plan data, restrict the rec output to a **454-character Japanese
-charset** (no Chinese ideographs), then **INT8-quantize** both ONNX models
-for a 3-4× speedup at half the size.
+floor-plan data, restrict the rec output to a **2 767-character Japanese
+charset** (full hiragana + katakana + halfwidth/fullwidth Latin/digits +
+common punctuation + measurement symbols + the 2 136 Joyo kanji + ~80
+floor-plan-specific extras), then **INT8-quantize** both ONNX models
+for a 3-4× speedup at roughly a quarter the size.
 
 > Audience: an autonomous agent or operator running this end-to-end on a
 > fresh EC2 GPU instance with the provided Docker image. Every step lists
@@ -20,8 +22,8 @@ After this runbook completes you will have these artefacts under
 | File | Size | Contents |
 | --- | --- | --- |
 | `det_v5_server_japan.onnx` | **~22 MB** (was ~85 MB) | DBNet++ with PP-HGNetV2-B4 backbone, INT8-quantized (weights + activations). Same input/output tensor shapes as `det_v5_server_base.onnx`, drop-in compatible with AssessMeister's `PaddleOcrOnnxEngine`. |
-| `rec_v5_server_japan.onnx` | **~16 MB** (was ~81 MB) | SVTR-LCNet CRNN with the **classifier head reshaped from 18 385 → 456 outputs** (454 chars + blank + space) and INT8-quantized. Fine-tuned on AssessMeister floor plans. Same input layout (NCHW, height=48, variable width) and CTC decoding as the original rec. |
-| `ppocr_keys_v5_japan.txt` | ~5 KB | The 454-character dictionary used by the rec model. Replaces `ppocr_keys_v5_server_base.txt` in the AssessMeister bundle. |
+| `rec_v5_server_japan.onnx` | **~25 MB** (was ~81 MB) | SVTR-LCNet CRNN with the **classifier head reshaped from 18 385 → 2 769 outputs** (2 767 chars + CTC blank + space) and INT8-quantized. Fine-tuned on AssessMeister floor plans + 718 canonical Japanese floor-plan vocabulary phrases. Same input layout (NCHW, height=48, variable width) and CTC decoding as the original rec. |
+| `ppocr_keys_v5_japan.txt` | ~12 KB | The 2 767-character dictionary used by the rec model: full hiragana + katakana + halfwidth/fullwidth Latin/digits + JP punctuation + measurement symbols + 2 136 Joyo kanji + floor-plan-specific kanji. Replaces `ppocr_keys_v5_server_base.txt` in the AssessMeister bundle. |
 | `eval_report.json` | ~10 KB | Hmean/precision/recall on the held-out floor-plan eval split (det + rec). |
 | `model_card.md` | ~4 KB | Provenance, charset, training data sizes, eval scores, quant config. |
 
@@ -29,6 +31,15 @@ After this runbook completes you will have these artefacts under
 classifier output dimension is reshaped. AssessMeister's existing
 `PaddleOcrOnnxEngine` runs the new ONNX with no code changes (just swap the
 two `.onnx` files and the keys file).
+
+> **Why the rec model is ~25 MB and not 16 MB.** An earlier draft of this
+> guide targeted a 454-char katakana-only charset (456-output classifier
+> head, ~16 MB INT8). Real Japanese floor plans are 80%+ kanji-driven, so
+> that charset was widened to 2 767 chars (Joyo + extras). The classifier
+> head grows from 456 → 2 769 logits, which adds ~9 MB to the INT8 file.
+> Worth it: the previous design dropped ~71% of the curated rec ground
+> truth at dataset-assembly time (kanji-bearing labels skipped); the
+> current design keeps ~100%.
 
 ---
 
@@ -39,6 +50,10 @@ have placed the following under `v5_training/`:
 
 ```
 v5_training/
+├── data/                                # tracked in git
+│   ├── floor_plan_vocabulary.py         # 718 canonical floor-plan room phrases
+│   ├── joyo_kanji.txt                   # 2 136 Joyo kanji (charset source)
+│   └── jinmeiyo_kanji.txt               # 650 Jinmeiyo kanji (reserve list)
 ├── base_models/
 │   ├── det_v5_server_base.onnx        # for size/accuracy comparison only
 │   ├── rec_v5_server_base.onnx        # for size/accuracy comparison only
@@ -70,17 +85,58 @@ auto-generated bboxes — those are too imprecise for production use.
 | Spec | Value | Why |
 | --- | --- | --- |
 | Instance type | **g5.xlarge** (4 vCPU, 16 GB RAM, A10G 24 GB) or **g4dn.xlarge** (T4 16 GB) | A10G is 2× faster on rec; T4 works at half the speed |
-| AMI | **NVIDIA Deep Learning AMI (Ubuntu 22.04)** | Includes CUDA 12.x, NVIDIA drivers, Docker, nvidia-container-toolkit |
+| AMI | **NVIDIA Deep Learning AMI (Ubuntu 22.04)** | Includes CUDA 12.x, NVIDIA drivers, Docker, nvidia-container-toolkit. Vanilla **Ubuntu 24.04 AMI** also works — see §2.1 for the manual prereq install (~5 min extra). |
 | Storage | **150 GB gp3** | Repo (~3 GB) + Docker layers (~12 GB) + training checkpoints (~15 GB) + dataset (~5 GB) |
 | Region | any with g5/g4dn capacity (eu-west-1, us-east-1) | — |
 | Spot? | yes for det+rec training, NO for export+quant (2-min checkpoint frequency tolerated) | save ~70 % |
+
+### 2.1 Vanilla Ubuntu 24.04 AMI — manual prereq install
+
+If you used a stock Ubuntu 24.04 AMI (cheaper, more flexible than the
+NVIDIA Deep Learning AMI), the agent must install drivers + Docker +
+nvidia-container-toolkit before §3. One-shot:
+
+```bash
+# NVIDIA driver (~3 min). 580-server matches the CUDA 12.6 image and
+# supports A10G/T4/L4/V100. Verify with `nvidia-smi` after install —
+# kernel module loads via modprobe (no reboot required on most kernels).
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nvidia-driver-580-server
+sudo modprobe nvidia && sudo modprobe nvidia_uvm
+nvidia-smi   # expect: A10G visible, driver 580.x
+
+# Docker + Compose v2 (~30 s)
+sudo apt-get install -y -qq docker.io docker-compose-v2
+
+# nvidia-container-toolkit — wires Docker to the host NVIDIA runtime
+curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+  | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+  | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+  | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+sudo apt-get update -qq
+sudo apt-get install -y -qq nvidia-container-toolkit
+sudo nvidia-ctk runtime configure --runtime=docker
+sudo systemctl restart docker
+
+# Japanese CJK fonts on the host (only needed if you intend to run
+# generate_synthetic.py outside the container). Inside the container the
+# Dockerfile already installs fonts-noto-cjk + fonts-noto-cjk-extra.
+sudo apt-get install -y -qq fonts-noto-cjk fonts-noto-cjk-extra
+
+# Smoke test the GPU passthrough
+sudo docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu22.04 nvidia-smi
+```
+
+If any of these fail, fall back to the NVIDIA Deep Learning AMI rather than
+fighting kernel-module / driver-version mismatches.
 
 Approximate runtime end-to-end on g5.xlarge:
 
 | Stage | Wall time |
 | --- | --- |
 | Docker build (first time) | 12-15 min |
-| Synthetic data generation (2 000 plans) | 25-30 min |
+| Synthetic data generation (2 000 plans) | 15-20 min |
 | Det fine-tune (15 epochs) | 6-8 h |
 | Rec fine-tune (40 epochs) | 8-10 h |
 | Inference dir export | <2 min |
@@ -109,40 +165,32 @@ ONNX export**:
 - `fonts-noto-cjk`, `fonts-noto-cjk-extra` — Japanese glyph rendering
 - `shm_size: 2gb` in the compose file — prevents Paddle DataLoader BUS errors
 
-**Two additions are needed for quantization.** Patch the Dockerfile:
-
-```diff
- RUN pip install \
-         "numpy<2" \
-         ...
-         paddle2onnx \
-+        "paddleslim>=2.5" \
-+        "onnxruntime-tools>=1.7" \
-         trdg \
-         ...
-```
+**Quantization deps are already in the Dockerfile** ([docker/Dockerfile.train](../docker/Dockerfile.train)
+already pins `paddleslim>=2.5` and `onnxruntime-tools>=1.7`):
 
 - `paddleslim` — only used as a fallback for Paddle-side static quantization
   if ONNX-runtime quantization rejects an op (rare on CRNN/DBNet but worth
-  having). 25 MB.
+  having). ~25 MB in the image.
 - `onnxruntime-tools` — provides the optimization passes invoked before
   static quantization. The `quantize_static` API itself ships in
   `onnxruntime`.
 
-Rebuild after the patch:
+Build the image:
 
 ```bash
 docker compose -f docker/docker-compose.train.yml build
+# First build: ~12-15 min on g5.xlarge home broadband. Final image ~9 GB.
 ```
 
 The compose file already exposes a `shell` service and mounts the repo at
 `/workspace/PaddleOCR`. The agent will run all subsequent commands inside
 that shell unless explicitly noted otherwise.
 
-### One-shot launcher service to add to `docker-compose.train.yml`
+### One-shot launcher service for the full pipeline
 
-Append this service so the agent can run the whole pipeline with a single
-`docker compose run`:
+[docker/docker-compose.train.yml](../docker/docker-compose.train.yml) already
+defines `fine-tune-japan-pipeline` so the entire runbook reduces to a single
+command:
 
 ```yaml
   fine-tune-japan-pipeline:
@@ -150,14 +198,17 @@ Append this service so the agent can run the whole pipeline with a single
     environment:
       - PYTHONUNBUFFERED=1
       - PYTHONIOENCODING=utf-8
+      - FORCE=${FORCE:-}
     command: bash v5_training/fine_tune.sh
 ```
 
-Where `v5_training/fine_tune.sh` is the wrapper script the agent generates
-in §4.1. With this in place the entire runbook reduces to:
+`v5_training/fine_tune.sh` is the wrapper script the agent generates in §17
+(idempotent step-runner with marker files). With it in place the entire
+runbook reduces to:
 
 ```bash
 docker compose -f docker/docker-compose.train.yml run --rm fine-tune-japan-pipeline
+# Re-run a stage: FORCE=1 docker compose ... run --rm fine-tune-japan-pipeline
 ```
 
 ---
@@ -208,71 +259,64 @@ and a one-line remediation hint.
 
 ## 5. Charset generation (2 min)
 
-The new rec model emits CTC logits over a **Japanese-only charset of 454
-characters**. Generate the dictionary before training so all label strings
-can be filtered against it.
+The rec model emits CTC logits over a **comprehensive Japanese OCR charset
+of 2 767 characters**. Generate the dictionary before training so all label
+strings can be filtered against it.
 
-Create `v5_training/scripts/build_japan_charset.py`:
+The script and source data live in the repo:
 
-```python
-#!/usr/bin/env python3
-"""Emit ppocr_keys_v5_japan.txt covering the floor-plan-OCR charset."""
-from pathlib import Path
-
-ranges = [
-    (0x0030, 0x0039),  # ASCII digits 0-9
-    (0x0041, 0x005A),  # ASCII A-Z
-    (0x0061, 0x007A),  # ASCII a-z
-    (0x3041, 0x3096),  # Hiragana
-    (0x30A1, 0x30FF),  # Katakana
-    (0xFF65, 0xFF9F),  # Halfwidth katakana
-    (0xFF10, 0xFF19),  # Fullwidth digits
-    (0xFF21, 0xFF3A),  # Fullwidth A-Z
-    (0xFF41, 0xFF5A),  # Fullwidth a-z
-]
-explicit = (
-    # Common ASCII punctuation used in floor plans
-    list("!\"#$%&'()*+,-./:;<=>?@[\\]^_") +
-    # Common Japanese punctuation
-    list("、。「」『』・ー/×÷≒≦≧°′″②③④⑤⑥⑦⑧⑨⑩※◯△□☆★▼▲") +
-    # Math/measurement
-    list("±×·¥£€§¶†‡‰′″‥…‐‑‒—―") +
-    # Superscripts
-    list("²³⁴")
-)
-
-chars = []
-seen = set()
-for lo, hi in ranges:
-    for cp in range(lo, hi + 1):
-        c = chr(cp)
-        if c not in seen:
-            seen.add(c); chars.append(c)
-for c in explicit:
-    if c not in seen:
-        seen.add(c); chars.append(c)
-
-out = Path(__file__).resolve().parent.parent / "output" / "release"
-out.mkdir(parents=True, exist_ok=True)
-target = out / "ppocr_keys_v5_japan.txt"
-target.write_text("\n".join(chars) + "\n", encoding="utf-8")
-print(f"wrote {target} ({len(chars)} characters)")
-```
+- [v5_training/scripts/build_japan_charset.py](scripts/build_japan_charset.py)
+  — composes the charset from kana ranges + punctuation/measurement symbols
+  + Joyo kanji + the canonical floor-plan vocabulary's kanji + any kanji
+  found in the curated AssessMeister GT.
+- [v5_training/data/joyo_kanji.txt](data/joyo_kanji.txt) — the 2 136 official
+  Joyo kanji (常用漢字, 2010 reform). Every Japanese newspaper, official
+  document, and architectural plan effectively limits itself to this set.
+- [v5_training/data/jinmeiyo_kanji.txt](data/jinmeiyo_kanji.txt) — the 650
+  Jinmeiyo (name) kanji as a reserve list. **Not** included in the charset
+  by default; add to `build_japan_charset.py`'s sources if you find missing
+  chars in real plans.
+- [v5_training/data/floor_plan_vocabulary.py](data/floor_plan_vocabulary.py)
+  — 718 canonical floor-plan phrases (residential / office / commercial /
+  industrial / medical / educational / hospitality / public / floor labels
+  / abbreviations). Its kanji set is unioned into the charset.
 
 Run:
 
 ```bash
 python v5_training/scripts/build_japan_charset.py
-# Expect: wrote .../ppocr_keys_v5_japan.txt (~454 characters)
+# Expect:
+#   wrote .../v5_training/output/release/ppocr_keys_v5_japan.txt  (2767 characters)
+#     ASCII printable     : 95
+#     Hiragana            : 88
+#     Katakana            : 95
+#     Halfwidth katakana  : 59
+#     Fullwidth ASCII     : 94
+#     CJK kanji           : 2140
+#     CJK punct & symbols : 31
+#     Other / measurement : 248
 ```
 
-> The PaddleOCR rec head adds `+1` for blank automatically; with
-> `use_space_char: true` it adds another `+1`. Final classifier output
-> dimension = **454 + 2 = 456**.
+Charset breakdown:
+
+| Block | Count | Examples |
+| --- | --- | --- |
+| Hiragana (incl. small + iteration marks) | 88 | あ-ん ぁゖ ゝゞ |
+| Katakana | 95 | ア-ヶ ヽヾ・ー |
+| Halfwidth katakana | 59 | ｱ-ﾝ ｡｢｣ |
+| ASCII printable | 95 | 0-9 A-Z a-z !"#$… |
+| Fullwidth Latin / digits / punctuation | 94 | ０-９ Ａ-Ｚ ａ-ｚ ！"# |
+| CJK punctuation | 31 | 、。「」『』【】〒… |
+| Measurement / geometry / encircled / superscript | 248 | ㎡ ㎜ ℃ ° ′ ″ ± × ÷ ≒ ≦ ≧ ① -⑳ ²³⁴ ※ ○ △ □ ☆ ★ ▼ ▲ |
+| **CJK kanji (Joyo + floor-plan extras)** | **2 140** | 寝室 玄関 階段 廊下 浴室 倉庫 … |
+
+> The PaddleOCR rec head adds `+1` for the CTC blank automatically; with
+> `use_space_char: true` it adds another `+1`. **Final classifier output
+> dimension = 2 767 + 2 = 2 769.**
 
 ---
 
-## 6. Synthetic data generation (25-30 min)
+## 6. Synthetic data generation (15-20 min)
 
 Generate 2 000 synthetic plans to bulk up the rec training set. This
 amortises across many distortion styles, font variations, and crowded
@@ -283,13 +327,29 @@ python v5_training/scripts/generate_synthetic.py \
     --count 2000 \
     --seed 1 \
     --out v5_training/output/synthetic
-# Expect: 2000 image+JSON pairs in output/synthetic/{images,json}
+# Expect:
+#   vocabulary: 759 room phrases (89 from 7 curated, 718 from canonical floor_plan_vocabulary), 147 measurements
+#   filler:     2282 chars not in vocab (25% of room placements draw from this pool to broaden char coverage)
+#   fonts:      8 (NotoSansCJK-{Regular,Medium,Bold,DemiLight,Light}.ttc + Serif variants)
+#   ...
+#   Done. Wrote 2000 plan(s) to v5_training/output/synthetic
 ```
 
-On g5.xlarge this runs ~100 plans/min CPU-bound (the generator doesn't use
-GPU). Each plan averages ~50-60 annotations spanning room names + dimension
-callouts in 14 distortion styles (clean, photocopy, aged paper, blurry
-scan, etc.).
+On g5.xlarge this runs ~150-200 plans/min CPU-bound (the generator doesn't
+use GPU). Each plan averages ~50-60 annotations spanning room names +
+dimension callouts in 14 distortion styles (clean, photocopy, aged paper,
+blurry scan, etc.).
+
+**Sampling strategy** ([scripts/generate_synthetic.py:691-704](scripts/generate_synthetic.py#L691-L704)):
+
+- **75 % of room placements**: `rng.choice(rooms)` from the 759-phrase pool
+  (89 curated AssessMeister room names ∪ 718 canonical floor-plan phrases).
+- **25 % of room placements**: `random_filler_string(rng, filler_pool, 2-8)`
+  drawing from the 2 282 charset characters that don't appear in any vocab
+  or measurement phrase. This guarantees every charset logit gets gradient
+  signal during training (otherwise ~1 700 of the 2 769 classifier outputs
+  would never see a positive label and would learn pure noise — the CRNN-
+  with-CTC failure mode where dead logits drift arbitrarily at inference).
 
 Sanity-check the spread:
 
@@ -467,11 +527,19 @@ Run:
 
 ```bash
 python v5_training/scripts/build_paddleocr_datasets.py
-# Expect on a 2000-synthetic + 11-real setup:
-#   loaded 2011 records (11 real, 2000 synthetic)
+# Expect on a 2000-synthetic + 9-real setup:
+#   loaded 2009 records (9 real, 2000 synthetic)
 #   det:  train=~1900 eval=~110
-#   rec:  train=~115000 eval=~6000  (skipped <500 OOV)
+#   rec:  train=~115000 eval=~6000  (skipped <50 OOV — comprehensive
+#                                     charset means almost no labels
+#                                     get dropped)
 ```
+
+> **OOV note.** With the original 442-char katakana-only charset the OOV-
+> skip ratio was ~71 % (kanji-bearing real-data labels dropped). The 2 767-
+> char charset reduces this to <0.1 % — every Joyo kanji + every char in
+> the canonical vocabulary is in-charset, and the curated GT is auto-fed
+> into the charset builder so any rare char is always representable.
 
 ---
 
@@ -610,8 +678,8 @@ python tools/export_model.py \
 
 The original `PP-OCRv5_server_rec` ends in a fully-connected layer
 projecting hidden features to **18 385 character classes** (the upstream
-`ppocrv5_dict.txt`). Our target charset has **454 characters**, so the
-classifier must be reshaped from 18 385 → 456 (chars + blank + space).
+`ppocrv5_dict.txt`). Our target charset has **2 767 characters**, so the
+classifier must be reshaped from 18 385 → 2 769 (chars + CTC blank + space).
 
 Two viable strategies:
 
@@ -753,8 +821,11 @@ paddle2onnx --model_dir v5_training/output/rec_japan_infer/ \
             --enable_onnx_checker True
 ```
 
-**Expected output:** two FP32 ONNX files of ~85 MB and ~30 MB respectively
-(rec is much smaller because of the reshaped classifier head). The
+**Expected output:** two FP32 ONNX files of ~85 MB and ~85 MB respectively.
+The det FP32 is unchanged from the base; the rec FP32 stays large because
+the SVTR backbone weights dominate (the classifier head shrunk from 18 385
+→ 2 769 logits — about a 9 MB reduction in FP32, or ~5 % of the model).
+The big size win comes after INT8 quantization in §12. The
 `enable_onnx_checker` flag triggers `onnx.checker.check_model()` so any
 op-level incompatibility is caught here, not at quantization time.
 
@@ -778,7 +849,7 @@ for tag, ref in [('det','v5_training/base_models/det_v5_server_base.onnx'),
 ```
 
 The det input/output shapes must match exactly. The rec input shape must
-match; the rec output's last dimension will be **456** (new) vs **18 386**
+match; the rec output's last dimension will be **2 769** (new) vs **18 386**
 (base) — that is the deliberate, advertised difference.
 
 ---
@@ -919,7 +990,7 @@ Run:
 python v5_training/scripts/quantize_onnx.py
 # Expect:
 #   det_v5_server_japan.onnx: ~22 MB
-#   rec_v5_server_japan.onnx: ~16 MB
+#   rec_v5_server_japan.onnx: ~25 MB
 ```
 
 > **Why QDQ + per_channel + reduce_range:**
@@ -966,10 +1037,10 @@ for tag, opath, shape_h in [
 Expected:
 ```
 det input=(1, 3, 736, 736) -> output=[(1, 1, 736, 736)]
-rec input=(1, 3, 48, 320) -> output=[(1, 80, 456)]
+rec input=(1, 3, 48, 320) -> output=[(1, 80, 2769)]
 ```
 
-(Rec last dim **456** = 454 chars + blank + space.)
+(Rec last dim **2 769** = 2 767 chars + CTC blank + space.)
 
 ### 13.2 End-to-end accuracy on the held-out eval split
 
@@ -1017,14 +1088,16 @@ for f in sorted(release.iterdir()):
     if f.suffix in ('.onnx','.txt') and 'fp32' not in f.name:
         h = hashlib.sha256(f.read_bytes()).hexdigest()[:16]
         card.append(f'- {f.name} ({f.stat().st_size/1024/1024:.1f} MB, sha256:{h})\n')
-card.append('\n## Charset\n454 characters + blank + space (456 logits).\n')
+card.append('\n## Charset\n2 767 characters + CTC blank + space (2 769 logits).\n')
 card.append('See ppocr_keys_v5_japan.txt for the full list.\n\n')
 card.append('## Training data\n')
-card.append('- 11 curated AssessMeister floor plans (real)\n')
-card.append('- 2000 synthetic plans with 14 distortion styles\n\n')
+card.append('- 9 curated AssessMeister floor plans (real, hand-corrected GT)\n')
+card.append('- 2 000 synthetic plans with 14 distortion styles\n')
+card.append('- Vocabulary: 759 unique room phrases (89 curated + 718 canonical)\n')
+card.append('- Sampling: 75% vocab phrases / 25% random-char strings (filler)\n\n')
 card.append('## Architecture\n')
 card.append('- det: DBNet++ on PP-HGNetV2_B4 backbone\n')
-card.append('- rec: SVTR-LCNet CRNN with reshaped 456-class head\n\n')
+card.append('- rec: SVTR-LCNet CRNN with reshaped 2 769-class head\n\n')
 card.append('## Quantization\n')
 card.append('- ONNX runtime QDQ static INT8 (per-channel, reduce-range)\n')
 card.append('- Calibration: 200 det + 300 rec stratified eval samples\n')
@@ -1086,11 +1159,11 @@ After this runbook completes, the agent should report:
 | Backbone | SVTR-LCNet (PP-LCNetV3 vision feature → SVTR transformer) |
 | Input tensor | `x` shape `[1, 3, 48, W]` (W ≤ 320, padded with zeros) |
 | Input preprocessing | RGB, scale to [-1, 1] (i.e. `(x/255 - 0.5) / 0.5`), HWC→CHW |
-| Output tensor | `softmax_*.tmp_0` shape `[1, T, 456]` — CTC logits over 454 chars + blank + space (was 18 386) |
+| Output tensor | `softmax_*.tmp_0` shape `[1, T, 2 769]` — CTC logits over 2 767 chars + CTC blank + space (was 18 386) |
 | Output post-processing | Greedy CTC decode against `ppocr_keys_v5_japan.txt` |
 | Quantization | INT8 static QDQ, per-channel, reduce-range |
-| Size on disk | ~16 MB (vs 81 MB FP32) — **5× smaller**, dominated by classifier-head shrinkage |
-| CPU latency | ~12 ms / 200-px-wide crop (Intel i7, vs ~38 ms FP32) — **3.2× faster** |
+| Size on disk | ~25 MB (vs 81 MB FP32) — **3.2× smaller**; classifier head accounts for ~6 MB and the SVTR backbone for the rest |
+| CPU latency | ~16-18 ms / 200-px-wide crop (Intel i7, vs ~38 ms FP32) — **~2.2× faster** |
 | Accuracy | ≥ 0.93 on AssessMeister eval crops |
 
 ### `ppocr_keys_v5_japan.txt`
@@ -1098,9 +1171,10 @@ After this runbook completes, the agent should report:
 | Property | Value |
 | --- | --- |
 | Encoding | UTF-8 (no BOM), one character per line, LF terminator |
-| Lines | 454 (use_space_char adds 1 blank + 1 space implicitly) |
-| Character ranges | ASCII 0-9 / A-Z / a-z; common ASCII punctuation; Hiragana U+3041..U+3096; Katakana U+30A1..U+30FF; halfwidth katakana; fullwidth digits/Latin; Japanese punctuation; math/measurement symbols; superscripts ² ³ ⁴ |
-| Notable exclusions | All CJK Unified Ideographs (U+4E00..U+9FFF) — no kanji |
+| Lines | 2 767 (use_space_char adds 1 blank + 1 space implicitly → 2 769 logits) |
+| Character ranges | ASCII 0-9 / A-Z / a-z; common ASCII punctuation; Hiragana U+3041..U+3096 (incl. small + iteration marks); Katakana U+30A1..U+30FF; halfwidth katakana U+FF65..U+FF9F; fullwidth digits/Latin/punctuation U+FF10..U+FF5E; CJK punctuation U+3000..U+303F; **2 136 Joyo kanji + ~80 floor-plan-specific kanji**; measurement symbols (㎡ ㎜ ℃ ° ′ ″ ± × ÷ ≒ ≦ ≧); encircled digits ① -⑳; superscripts ²³⁴; geometric/marker symbols ※ ○ △ □ ☆ ★ ▼ ▲ |
+| Notable inclusions | Joyo kanji set covers ~99% of printed Japanese text. Floor-plan-specific kanji are auto-merged from the curated GT and from the 718 canonical floor-plan vocabulary phrases |
+| Notable exclusions | Jinmeiyo (人名漢字) name kanji — kept in [data/jinmeiyo_kanji.txt](data/jinmeiyo_kanji.txt) as a reserve list. CJK Extension A/B/C blocks excluded as they don't appear in printed plans |
 
 ### Drop-in compatibility with AssessMeister
 

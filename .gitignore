@@ -48,4 +48,6 @@ test_tipc/web/node_modules/
 !/v5_training/README.md
 !/v5_training/fine_tune_agent_guide.md
 !/v5_training/scripts/
+!/v5_training/data/
 /v5_training/scripts/__pycache__/
+/v5_training/data/__pycache__/
