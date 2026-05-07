@@ -1,0 +1,193 @@
+Global:
+  model_name: PP-OCRv5_mobile_det
+  debug: false
+  use_gpu: true
+  epoch_num: &epoch_num 15
+  log_smooth_window: 20
+  print_batch_step: 50
+  save_model_dir: ./v5_training/output/det_mobile_japan
+  save_epoch_step: 1
+  eval_batch_step:
+  - 0
+  - 500
+  cal_metric_during_train: false
+  checkpoints:
+  pretrained_model: ./v5_training/output/pretrained/PP-OCRv5_mobile_det_pretrained.pdparams
+  save_inference_dir: null
+  use_visualdl: false
+  infer_img: doc/imgs_en/img_10.jpg
+  save_res_path: ./v5_training/output/det_mobile_japan/predicts.txt
+  d2s_train_image_shape: [3, 640, 640]
+  distributed: false
+
+Architecture:
+  model_type: det
+  algorithm: DB
+  Transform: null
+  Backbone:
+    name: PPLCNetV3
+    scale: 0.75
+    det: True
+  Neck:
+    name: RSEFPN
+    out_channels: 96
+    shortcut: True
+  Head:
+    name: DBHead
+    k: 50
+    fix_nan: True
+
+Loss:
+  name: DBLoss
+  balance_loss: true
+  main_loss_type: DiceLoss
+  alpha: 5
+  beta: 10
+  ohem_ratio: 3
+
+Optimizer:
+  name: Adam
+  beta1: 0.9
+  beta2: 0.999
+  lr:
+    name: Cosine
+    learning_rate: 0.0005
+    warmup_epoch: 1
+  regularizer:
+    name: L2
+    factor: 5.0e-05
+
+PostProcess:
+  name: DBPostProcess
+  thresh: 0.3
+  box_thresh: 0.6
+  max_candidates: 1000
+  unclip_ratio: 1.5
+
+Metric:
+  name: DetMetric
+  main_indicator: hmean
+
+Train:
+  dataset:
+    name: SimpleDataSet
+    data_dir: ./v5_training/output/dataset/det
+    label_file_list:
+      - ./v5_training/output/dataset/det/train_label.txt
+    ratio_list: [1.0]
+    transforms:
+    - DecodeImage:
+        img_mode: BGR
+        channel_first: false
+    - DetLabelEncode: null
+    # Enhanced augmentation for blurry / disfigured / scanned floor plans.
+    # Names match albumentations 2.x API (the layer IaaAugment dispatches to).
+    # On top of the 14 distortion styles synthesised at plan-rendering time,
+    # we add training-time blur, JPEG-style compression, and brightness/
+    # contrast jitter so the model learns invariance even on conditions the
+    # synth distortions didn't quite hit.
+    - IaaAugment:
+        augmenter_args:
+        - type: Affine
+          args:
+            rotate:
+            - -5
+            - 5
+        - type: Resize
+          args:
+            size:
+            - 0.5
+            - 2.5
+        - type: GaussianBlur
+          args:
+            blur_limit:
+            - 3
+            - 7
+            p: 0.3
+        - type: ImageCompression
+          args:
+            quality_range:
+            - 40
+            - 95
+            p: 0.3
+        - type: RandomBrightnessContrast
+          args:
+            brightness_limit: 0.25
+            contrast_limit: 0.25
+            p: 0.3
+    - EastRandomCropData:
+        size:
+        - 640
+        - 640
+        max_tries: 50
+        keep_ratio: true
+    - MakeBorderMap:
+        shrink_ratio: 0.4
+        thresh_min: 0.3
+        thresh_max: 0.7
+        total_epoch: *epoch_num
+    - MakeShrinkMap:
+        shrink_ratio: 0.4
+        min_text_size: 8
+        total_epoch: *epoch_num
+    - NormalizeImage:
+        scale: 1./255.
+        mean:
+        - 0.485
+        - 0.456
+        - 0.406
+        std:
+        - 0.229
+        - 0.224
+        - 0.225
+        order: hwc
+    - ToCHWImage: null
+    - KeepKeys:
+        keep_keys:
+        - image
+        - threshold_map
+        - threshold_mask
+        - shrink_map
+        - shrink_mask
+  loader:
+    shuffle: true
+    drop_last: false
+    batch_size_per_card: 8
+    num_workers: 4
+
+Eval:
+  dataset:
+    name: SimpleDataSet
+    data_dir: ./v5_training/output/dataset/det
+    label_file_list:
+      - ./v5_training/output/dataset/det/eval_label.txt
+    transforms:
+    - DecodeImage:
+        img_mode: BGR
+        channel_first: false
+    - DetLabelEncode: null
+    - DetResizeForTest:
+    - NormalizeImage:
+        scale: 1./255.
+        mean:
+        - 0.485
+        - 0.456
+        - 0.406
+        std:
+        - 0.229
+        - 0.224
+        - 0.225
+        order: hwc
+    - ToCHWImage: null
+    - KeepKeys:
+        keep_keys:
+        - image
+        - shape
+        - polys
+        - ignore_tags
+  loader:
+    shuffle: false
+    drop_last: false
+    batch_size_per_card: 1
+    num_workers: 2
+profiler_options: null
