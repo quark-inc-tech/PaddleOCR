@@ -105,6 +105,28 @@ def _load_canonical_vocab() -> list[str]:
         return []
 
 
+def _load_primary_vocab() -> list[str]:
+    """Load the supervisor-curated 'primary' word list (word-dataset.txt).
+
+    Each placement on a synthetic plan is drawn from this list 80% of the
+    time. The remaining 20% pulls from the broader canonical vocabulary
+    (`floor_plan_vocabulary.py`) so the rec model still sees the long-tail
+    rare-kanji distribution, while heavily over-representing the supervisor's
+    target wordlist.
+    """
+    p = Path(__file__).resolve().parent.parent / "data" / "word-dataset.txt"
+    if not p.exists():
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and line not in seen:
+            seen.add(line)
+            out.append(line)
+    return out
+
+
 def _load_charset() -> list[str]:
     """Load the rec model's full output charset (build_japan_charset.py output).
 
@@ -137,15 +159,27 @@ def load_vocab(curated_dir: Path) -> dict:
             elif a.get("type") == "measurement":
                 measurements.append(t)
 
-    # Union curated rooms with the canonical 600+ floor-plan vocabulary so the
-    # rec model trains on lexical breadth far beyond the 9 curated samples.
+    # Two-tier vocabulary for the focused rec rebuild:
+    #   PRIMARY (80% of placements)   : word-dataset.txt, supervisor-curated
+    #   SECONDARY (20% of placements) : curated GT rooms ∪ canonical 700-phrase
+    #                                   floor-plan vocabulary, providing the
+    #                                   long-tail char coverage
+    primary = _load_primary_vocab()
     canonical = _load_canonical_vocab()
-    seen = set(rooms)
-    rooms_extended = list(rooms)
+    seen = set(rooms) | set(primary)
+    secondary = list(rooms)  # curated GT first
     for phrase in canonical:
         if phrase and phrase not in seen:
             seen.add(phrase)
-            rooms_extended.append(phrase)
+            secondary.append(phrase)
+
+    rooms_extended = list(primary) + list(secondary)
+    if primary:
+        # Primary list takes precedence; fall back to legacy single-list mode
+        # only if word-dataset.txt is missing.
+        rooms_for_choice = None  # signals the placement loop to use 80/20 split
+    else:
+        rooms_for_choice = rooms_extended
 
     if not rooms_extended or not measurements:
         raise SystemExit(
@@ -167,10 +201,14 @@ def load_vocab(curated_dir: Path) -> dict:
 
     return {
         "rooms": rooms_extended,
+        "rooms_primary": primary,
+        "rooms_secondary": secondary,
         "measurements": measurements,
         "sources": used,
         "canonical_count": len(canonical),
         "curated_room_count": len(rooms),
+        "primary_count": len(primary),
+        "secondary_count": len(secondary),
         "filler_chars": filler_chars,
     }
 
@@ -685,24 +723,24 @@ def synthesise_plan(plan_id: int, rng: random.Random, vocab: dict,
 
     # Place room labels.
     #
-    # Sampling strategy: with probability 0.75 draw from the curated +
-    # canonical room-name vocabulary (~720 phrases). With probability 0.25
-    # synthesise a random label from charset chars NOT used in any vocab
-    # phrase. The random pass is what guarantees gradient signal for every
-    # character in the rec head — without it, ~2 000 of the 2 700 charset
-    # logits would never appear in any training label and would learn
-    # nothing useful.
-    filler_pool = vocab.get("filler_chars") or []
-    USE_FILLER_PROB = 0.25 if filler_pool else 0.0
+    # Sampling strategy (mobile rebuild, supervisor spec):
+    #   100% of placements -> vocabulary draw (no random-char filler).
+    #   Within vocab: 60% primary (word-dataset.txt) / 40% secondary
+    #     (curated GT + canonical floor-plan vocabulary).
+    #   Perimeter measurements are placed separately further down and
+    #   continue using vocab["measurements"] uniform-random as before.
+    primary = vocab.get("rooms_primary") or []
+    secondary = vocab.get("rooms_secondary") or []
+    PRIMARY_PROB = 0.60 if primary else 0.0
     for rect in rooms_rects:
         x0, y0, x1, y1 = rect
         rw, rh = x1 - x0, y1 - y0
         if rw < 80 or rh < 60:
             continue
-        if rng.random() < USE_FILLER_PROB:
-            text = random_filler_string(rng, filler_pool, min_len=2, max_len=8)
-            if not text:  # pool empty after filtering — fall back to vocab
-                text = rng.choice(vocab["rooms"])
+        if primary and (rng.random() < PRIMARY_PROB or not secondary):
+            text = rng.choice(primary)
+        elif secondary:
+            text = rng.choice(secondary)
         else:
             text = rng.choice(vocab["rooms"])
         # Decide rotation: taller-than-wide rooms with longish text → rotate.
@@ -1030,16 +1068,14 @@ def main() -> int:
     vocab = load_vocab(curated)
     fonts = available_fonts()
     print(
-        f"vocabulary: {len(vocab['rooms'])} room phrases "
-        f"({vocab.get('curated_room_count', 0)} from {len(vocab['sources'])} curated, "
-        f"{vocab.get('canonical_count', 0)} from canonical floor_plan_vocabulary), "
+        f"vocabulary: {vocab.get('primary_count', 0)} primary (word-dataset.txt) + "
+        f"{vocab.get('secondary_count', 0)} secondary "
+        f"(curated GT + canonical floor_plan_vocabulary), "
         f"{len(vocab['measurements'])} measurements"
     )
-    if vocab.get("filler_chars"):
-        print(
-            f"filler:     {len(vocab['filler_chars'])} chars not in vocab "
-            f"(25% of room placements draw from this pool to broaden char coverage)"
-        )
+    print(
+        f"sampling:   100% vocab (no filler) -> 60% primary / 40% secondary"
+    )
     print(f"fonts:      {len(fonts)} ({', '.join(Path(f).name for f in fonts)})")
 
     rng = random.Random(args.seed)

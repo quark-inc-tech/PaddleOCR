@@ -15,11 +15,31 @@ shapes derived from the rec config's `character_dict_path`.
 """
 
 from pathlib import Path
+import argparse
 import paddle
 
 ROOT = Path(__file__).resolve().parent.parent
-src = ROOT / "output" / "pretrained" / "PP-OCRv5_server_rec_pretrained.pdparams"
-dst = ROOT / "output" / "pretrained" / "PP-OCRv5_server_rec_japan_init.pdparams"
+
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument(
+    "--src",
+    default=str(ROOT / "output" / "pretrained" / "PP-OCRv5_server_rec_pretrained.pdparams"),
+    help="path to the upstream pretrained .pdparams (server or mobile)",
+)
+ap.add_argument(
+    "--dst",
+    default=None,
+    help="path to write the stripped checkpoint to (default: derive from --src "
+         "by appending _japan_init before the extension)",
+)
+args = ap.parse_args()
+
+src = Path(args.src)
+dst = Path(args.dst) if args.dst else src.with_name(
+    src.name.replace("_pretrained.pdparams", "_japan_init.pdparams")
+)
+if not src.exists():
+    raise SystemExit(f"src not found: {src}")
 
 state = paddle.load(str(src))
 print(f"loaded {len(state)} tensors from {src.name}")

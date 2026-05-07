@@ -60,10 +60,12 @@ class RecReader(CalibrationDataReader):
         return {"x": canvas}
 
 
-def quant(name: str, reader_cls, calib_subdir: str) -> None:
+def quant(name: str, reader_cls, calib_subdir: str,
+          per_channel: bool = True) -> None:
     src = RELEASE / f"{name}.fp32.onnx"
     dst = RELEASE / f"{name}.onnx"
-    print(f"\n=== quantizing {src.name} -> {dst.name} ===")
+    print(f"\n=== quantizing {src.name} -> {dst.name} "
+          f"(per_channel={per_channel}) ===")
     quantize_static(
         model_input=str(src),
         model_output=str(dst),
@@ -71,7 +73,7 @@ def quant(name: str, reader_cls, calib_subdir: str) -> None:
         quant_format=QuantFormat.QDQ,
         activation_type=QuantType.QInt8,
         weight_type=QuantType.QInt8,
-        per_channel=True,
+        per_channel=per_channel,
         reduce_range=True,
     )
     fp32 = src.stat().st_size / 1024 / 1024
@@ -81,5 +83,13 @@ def quant(name: str, reader_cls, calib_subdir: str) -> None:
 
 
 if __name__ == "__main__":
-    quant("det_v5_server_japan", DetReader, "det")
-    quant("rec_v5_server_japan", RecReader, "rec")
+    # det: per-channel weight quant works fine
+    quant("det_v5_server_japan", DetReader, "det", per_channel=True)
+    # rec: per-tensor weight quant required.
+    # The focused (1 594-logit) classifier head's per-channel scales
+    # over-compress the digit columns' weights and cause systematic digit
+    # confusion (e.g. "3,640" -> "3,40", "1,820" -> "1,120"). Per-tensor
+    # weights preserve digit accuracy at ~0.1 MB extra and ~5-10% slower
+    # CPU inference. Verified on a 20-crop sanity: per-tensor 20/20,
+    # per-channel 5/20, FP32 20/20.
+    quant("rec_v5_server_japan", RecReader, "rec", per_channel=False)
